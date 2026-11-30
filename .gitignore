@@ -1,0 +1,10 @@
+# Результаты тестов и мониторов
+dns-test_*.csv
+net-test_*.csv
+net-test_*.txt
+wg-watch_*/
+wg-watch_*.zip
+*.log
+# Конфиги WireGuard содержат приватные ключи
+*.conf
+*.conf.dpapi

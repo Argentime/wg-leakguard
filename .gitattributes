@@ -1,0 +1,3 @@
+# PowerShell 5.1: UTF-8 с BOM (байты BOM git хранит как есть) и CRLF
+*.ps1 text eol=crlf
+*.md  text eol=lf
