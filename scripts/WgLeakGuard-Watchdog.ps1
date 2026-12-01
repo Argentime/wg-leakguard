@@ -9,9 +9,13 @@
        к DNS-серверу туннеля не получили ответа за DnsTimeoutMs. В такие периоды
        туннель теряет пакеты, сайты открываются по 5-10 секунд или с ошибкой,
        а перезапуск возвращает нормальную скорость.
-  Перед перезапуском проверяет шлюз Wi-Fi: если не отвечает и он, проблема в самой
-  сети, и перезапуск туннеля не поможет. Адрес туннеля при перезапуске не меняется,
-  поэтому открытые соединения не рвутся, а только ненадолго замирают.
+  Не перезапускает:
+    - если не отвечает шлюз Wi-Fi или нет подключения: проблема в самой сети;
+    - первые NetSettleSec секунд после перебоя Wi-Fi: туннель обычно восстанавливается сам;
+    - первые StartupGraceSec секунд после запуска сторожа и WakeGraceSec после сна.
+  Если перезапуск не удался (служба не запустилась), сторож продолжает поднимать туннель:
+  через 5, 15, 30, 60 с и дальше раз в минуту; с третьей попытки — переустанавливает
+  службу туннеля из конфигурации клиента WireGuard (как кнопка Activate в клиенте).
   Если туннель опущен вручную — ничего не делает.
   Журнал: C:\ProgramData\WG-LeakGuard\watchdog.log
 #>
@@ -25,7 +29,11 @@ param(
     [string[]]$PingTargets = @('1.1.1.1', '8.8.8.8'),
     [int]$DnsProbeEverySec = 2,
     [int]$DnsTimeoutMs     = 1500,
-    [int]$DnsFailChecks    = 3
+    [int]$DnsFailChecks    = 3,
+    [int]$StartupGraceSec  = 45,
+    [int]$WakeGraceSec     = 60,
+    [int]$NetSettleSec     = 15,
+    [int]$StableResetSec   = 300
 )
 
 $ErrorActionPreference = 'Continue'
@@ -33,15 +41,20 @@ $StateDir  = Join-Path $env:ProgramData 'WG-LeakGuard'
 $StateFile = Join-Path $StateDir 'state.json'
 $LogFile   = Join-Path $StateDir 'watchdog.log'
 $WgExe     = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
+$WgGui     = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
+$DpapiConf = Join-Path $env:ProgramFiles "WireGuard\Data\Configurations\$TunnelName.conf.dpapi"
 $SvcName   = "WireGuardTunnel`$$TunnelName"
-$AliveRxBytes = 2048   # столько принятых байт за интервал = трафик точно идёт
-$GraceBaseSec = 15     # после перезапуска даём туннелю подняться
+$AliveRxBytes  = 2048              # столько принятых байт за интервал = трафик точно идёт
+$GraceBaseSec  = 15                # после перезапуска даём туннелю подняться
+$RecoverDelays = @(5, 15, 30, 60)  # паузы между попытками поднять туннель после сбоя перезапуска
+$SvcTimeoutSec = 20                # сколько ждать остановки / запуска службы
 
 function Write-Log([string]$Message) {
     $line = '{0}  {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message
     try {
         if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 1MB) {
-            Get-Content -LiteralPath $LogFile -Tail 2000 | Set-Content -LiteralPath $LogFile -Encoding UTF8
+            $tail = @(Get-Content -LiteralPath $LogFile -Tail 2000)
+            Set-Content -LiteralPath $LogFile -Value $tail -Encoding UTF8
         }
         Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8
     }
@@ -54,32 +67,36 @@ function Get-WgPeer {
     $f  = $out[1] -split "`t"
     $hs = [long]$f[4]
     [pscustomobject]@{
+        Endpoint     = $f[2]
         Rx           = [long]$f[5]
+        Tx           = [long]$f[6]
         HandshakeAge = if ($hs) { [int]([DateTimeOffset]::UtcNow.ToUnixTimeSeconds() - $hs) } else { -1 }
     }
 }
 
-function Test-AnyPing([string[]]$Targets, [int]$TimeoutMs) {
-    # Все адреса пингуются одновременно, поэтому проверка занимает не дольше TimeoutMs
-    $pingers = @(); $tasks = @()
+function Invoke-Ping([string[]]$Targets, [int]$TimeoutMs) {
+    # Все адреса пингуются одновременно, поэтому проверка занимает не дольше TimeoutMs.
+    # Результат: таблица «адрес -> ответил ли».
+    $result = @{}; $pingers = @(); $tasks = @{}
     foreach ($t in $Targets) {
-        if (-not $t) { continue }
+        if (-not $t -or $result.ContainsKey($t)) { continue }
+        $result[$t] = $false
         $p = [System.Net.NetworkInformation.Ping]::new()
         $pingers += $p
-        try { $tasks += $p.SendPingAsync($t, $TimeoutMs) } catch { }
+        try { $tasks[$t] = $p.SendPingAsync($t, $TimeoutMs) } catch { }
     }
     try {
         if ($tasks.Count) {
-            [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]$tasks, $TimeoutMs + 300)
+            [void][System.Threading.Tasks.Task]::WaitAll([System.Threading.Tasks.Task[]]@($tasks.Values), $TimeoutMs + 300)
         }
     }
     catch { }
-    $ok = $false
-    foreach ($task in $tasks) {
-        if ($task.Status -eq 'RanToCompletion' -and $task.Result.Status -eq 'Success') { $ok = $true }
+    foreach ($t in @($tasks.Keys)) {
+        $task = $tasks[$t]
+        if ($task.Status -eq 'RanToCompletion' -and $task.Result.Status -eq 'Success') { $result[$t] = $true }
     }
     $pingers | ForEach-Object { $_.Dispose() }
-    return $ok
+    return $result
 }
 
 function Get-UplinkGateway {
@@ -130,16 +147,108 @@ function Test-DnsProbe([string]$Server) {
     finally { $udp.Close() }
 }
 
+# --- Управление службой туннеля ------------------------------------------------
+# Restart-Service блокировал сторожа до ~5 минут и при сбое запуска оставлял службу
+# остановленной. Здесь каждое действие с таймаутом, а результат — текст ошибки или $null.
+
+function Get-TunnelStatus {
+    $s = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    if ($s) { return [string]$s.Status } else { return 'нет службы' }
+}
+
+function Wait-TunnelStatus([string]$Want, [int]$TimeoutSec) {
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt $TimeoutSec) {
+        $st = Get-TunnelStatus
+        if ($st -eq $Want) { return $true }
+        # Служба уже остановилась, хотя мы ждём запуска, — запуск сорвался
+        if ($Want -eq 'Running' -and $st -eq 'Stopped' -and $sw.Elapsed.TotalSeconds -ge 2) { return $false }
+        Start-Sleep -Milliseconds 250
+    }
+    return $false
+}
+
+function Get-ErrorText($ErrorRecord) {
+    $e = $ErrorRecord.Exception
+    while ($e.InnerException) { $e = $e.InnerException }
+    return $e.Message
+}
+
+function Start-TunnelService {
+    $s = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    if (-not $s) { return 'службы туннеля нет' }
+    try {
+        if ([string]$s.Status -eq 'Running') { return $null }
+        if ([string]$s.Status -eq 'Stopped') { $s.Start() }
+    }
+    catch { return (Get-ErrorText $_) }
+    if (Wait-TunnelStatus 'Running' $SvcTimeoutSec) { return $null }
+    return "служба не запустилась (состояние: $(Get-TunnelStatus))"
+}
+
+function Stop-TunnelService {
+    $s = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    if (-not $s) { return 'службы туннеля нет' }
+    try {
+        if ([string]$s.Status -ne 'Stopped' -and [string]$s.Status -ne 'StopPending') { $s.Stop() }
+    }
+    catch { return (Get-ErrorText $_) }
+    if (Wait-TunnelStatus 'Stopped' $SvcTimeoutSec) { return $null }
+    return "служба не остановилась за $SvcTimeoutSec с (состояние: $(Get-TunnelStatus))"
+}
+
+function Restart-Tunnel {
+    $e = Stop-TunnelService
+    if ($e) { return "остановка: $e" }
+    $e = Start-TunnelService
+    if ($e) { return "запуск: $e" }
+    return $null
+}
+
+function Reset-TunnelService {
+    # То же, что делает клиент WireGuard по кнопке Activate: служба туннеля удаляется
+    # и ставится заново из сохранённой в клиенте конфигурации.
+    if (-not (Test-Path -LiteralPath $DpapiConf) -or -not (Test-Path -LiteralPath $WgGui)) {
+        return 'конфигурация туннеля в клиенте WireGuard не найдена'
+    }
+    try {
+        if (Get-Service -Name $SvcName -ErrorAction SilentlyContinue) {
+            Start-Process -FilePath $WgGui -ArgumentList '/uninstalltunnelservice', "`"$TunnelName`"" -Wait -WindowStyle Hidden
+            for ($i = 0; $i -lt 60 -and (Get-Service -Name $SvcName -ErrorAction SilentlyContinue); $i++) {
+                Start-Sleep -Milliseconds 250
+            }
+        }
+        Start-Process -FilePath $WgGui -ArgumentList '/installtunnelservice', "`"$DpapiConf`"" -Wait -WindowStyle Hidden
+    }
+    catch { return (Get-ErrorText $_) }
+    if (Wait-TunnelStatus 'Running' 30) { return $null }
+    return "после переустановки служба не запустилась (состояние: $(Get-TunnelStatus))"
+}
+# ---------------------------------------------------------------------------
+
 Write-Log "Сторож запущен (туннель $TunnelName)."
 
-$fails          = 0
-$dnsFails       = 0
-$lastDnsProbe   = [datetime]::MinValue
-$problemSince   = $null
-$prevRx         = $null
-$graceUntil     = Get-Date
-$restartsInRow  = 0
+$fails            = 0
+$dnsFails         = 0
+$lastDnsProbe     = [datetime]::MinValue
+$dnsServer        = $null
+$dnsServerAt      = [datetime]::MinValue
+$prevRx           = $null
+$graceUntil       = (Get-Date).AddSeconds($StartupGraceSec)   # туннель мог ещё не успеть подняться
+$restartsInRow    = 0
+$healthySince     = $null
+$problemSince     = $null
+$problemRestarts  = 0
 $localIssueLogged = $false
+$settleLogged     = $false
+$gw               = $null
+$gwEverOk         = $false   # отвечал ли этот шлюз на ping хоть раз (некоторые роутеры не отвечают)
+$gwCheckedAt      = [datetime]::MinValue
+$lastNetIssue     = [datetime]::MinValue
+$recover          = $null    # не $null — перезапуск не удался, и мы поднимаем туннель повторно
+$expectedNext     = Get-Date
+$hourStart        = Get-Date
+$hourRestarts     = 0
 
 while ($true) {
     if (-not (Test-Path -LiteralPath $StateFile)) {
@@ -147,42 +256,119 @@ while ($true) {
         break
     }
 
-    $t   = Get-Date
+    $t = Get-Date
+
+    # Компьютер спал (или процесс надолго замирал): сеть и туннель ещё поднимаются
+    $lag = ($t - $expectedNext).TotalSeconds
+    if ($lag -gt 10) {
+        Write-Log ('Сторож не работал ~{0} с (сон или гибернация) — даю сети {1} с подняться.' -f [int]$lag, $WakeGraceSec)
+        $wake = $t.AddSeconds($WakeGraceSec)
+        if ($wake -gt $graceUntil) { $graceUntil = $wake }
+        $fails = 0; $dnsFails = 0; $prevRx = $null
+        if ($recover -and $recover.NextAt -lt $wake) { $recover.NextAt = $wake }
+    }
+
+    if (($t - $hourStart).TotalMinutes -ge 60) {
+        Write-Log "Сторож работает. Туннель: $(Get-TunnelStatus). Перезапусков за час: $hourRestarts."
+        $hourStart = $t; $hourRestarts = 0
+    }
+
     $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
 
-    if (-not $svc -or $svc.Status -ne 'Running') {
+    if ($recover) {
+        # --- 0. Поднимаем туннель после неудачного перезапуска ---
+        if ($svc -and [string]$svc.Status -eq 'Running') {
+            Write-Log ('Туннель снова поднят (через ~{0} с после сбоя перезапуска).' -f [int]($t - $recover.Since).TotalSeconds)
+            $recover = $null
+            $graceUntil = $t.AddSeconds($GraceBaseSec)
+            $fails = 0; $dnsFails = 0; $prevRx = $null; $dnsServerAt = [datetime]::MinValue
+        }
+        elseif (-not $svc -and -not $recover.Removed) {
+            # Службу удалили не мы — значит, туннель выключили в клиенте WireGuard
+            Write-Log 'Служба туннеля удалена (туннель выключен в клиенте WireGuard) — больше не пытаюсь его поднять.'
+            $recover = $null
+        }
+        elseif ($t -ge $recover.NextAt -and (-not $svc -or [string]$svc.Status -eq 'Stopped')) {
+            $recover.Attempt++
+            $n = $recover.Attempt
+            if ($n -ge 3 -and (Test-Path -LiteralPath $DpapiConf)) {
+                $how = 'переустановка службы'
+                $recover.Removed = $true
+                $err = Reset-TunnelService
+            }
+            else {
+                $how = 'запуск службы'
+                $err = Start-TunnelService
+            }
+            if ($err) {
+                if ($n -le 5 -or $n % 10 -eq 0) { Write-Log "Попытка $n поднять туннель ($how) не удалась: $err" }
+                $delay = $RecoverDelays[[math]::Min($n, $RecoverDelays.Count) - 1]
+                $recover.NextAt = (Get-Date).AddSeconds($delay)
+            }
+            else {
+                Write-Log ('Туннель снова поднят: попытка {0} ({1}), через ~{2} с после сбоя перезапуска.' -f $n, $how, [int]((Get-Date) - $recover.Since).TotalSeconds)
+                $recover = $null
+                $graceUntil = (Get-Date).AddSeconds($GraceBaseSec)
+                $fails = 0; $dnsFails = 0; $prevRx = $null; $dnsServerAt = [datetime]::MinValue
+            }
+        }
+        # Служба в промежуточном состоянии (StartPending, StopPending) — ждём
+    }
+    elseif (-not $svc -or [string]$svc.Status -ne 'Running') {
         # Туннель опущен (вручную или ещё не поднят) — не вмешиваемся
         $fails = 0; $dnsFails = 0; $prevRx = $null
     }
     else {
-        # --- 1. Жив ли туннель ---
+        # --- 1. Жив ли туннель (и отвечает ли шлюз Wi-Fi — одновременно) ---
+        if (($t - $gwCheckedAt).TotalSeconds -ge 10 -or $fails -gt 0) {
+            $newGw = Get-UplinkGateway
+            if ($newGw -ne $gw) { $gw = $newGw; $gwEverOk = $false }
+            $gwCheckedAt = $t
+        }
         $peer = Get-WgPeer
         $rxDelta = $null
         if ($peer) {
             if ($null -ne $prevRx) { $rxDelta = $peer.Rx - $prevRx }
             $prevRx = $peer.Rx
         }
-        $alive = (Test-AnyPing $PingTargets $PingTimeoutMs) -or ($null -ne $rxDelta -and $rxDelta -ge $AliveRxBytes)
+        $pings = Invoke-Ping (@($PingTargets) + @($gw | Where-Object { $_ })) $PingTimeoutMs
+        $pingOk = $false
+        foreach ($p in $PingTargets) { if ($pings[$p]) { $pingOk = $true } }
+        $gwOk = [bool]($gw -and $pings[$gw])
+        if ($gwOk) { $gwEverOk = $true }
+        # Перебой сети: пропал маршрут через Wi-Fi или замолчал шлюз, который обычно отвечает
+        $netIssue = (-not $gw) -or ($gwEverOk -and -not $gwOk)
+        if ($netIssue) { $lastNetIssue = $t }
+
+        $alive = $pingOk -or ($null -ne $rxDelta -and $rxDelta -ge $AliveRxBytes)
         if ($alive) { $fails = 0 } else { $fails++ }
 
         # --- 2. Не деградировал ли он: отвечает ли DNS туннеля ---
-        $dnsChecked = $false
         if (($t - $lastDnsProbe).TotalSeconds -ge $DnsProbeEverySec) {
             $lastDnsProbe = $t
-            $dnsChecked = $true
-            if (Test-DnsProbe (Get-TunnelDnsServer)) { $dnsFails = 0 } else { $dnsFails++ }
+            if (-not $dnsServer -or ($t - $dnsServerAt).TotalSeconds -ge 60) {
+                $dnsServer = Get-TunnelDnsServer; $dnsServerAt = $t
+            }
+            if (Test-DnsProbe $dnsServer) { $dnsFails = 0 } else { $dnsFails++ }
         }
 
         $healthy = $alive -and $dnsFails -eq 0
         if ($healthy) {
-            if ($restartsInRow -gt 0) {
-                $sec = if ($problemSince) { [int]((Get-Date) - $problemSince).TotalSeconds } else { '?' }
-                Write-Log "Туннель снова работает нормально. Проблема длилась ~$sec с."
+            if (-not $healthySince) { $healthySince = $t }
+            if ($problemSince) {
+                if ($problemRestarts -gt 0) {
+                    Write-Log ('Туннель снова работает нормально. Проблема длилась ~{0} с.' -f [int]($t - $problemSince).TotalSeconds)
+                }
+                $problemSince = $null; $problemRestarts = 0; $localIssueLogged = $false; $settleLogged = $false
             }
-            $restartsInRow = 0; $localIssueLogged = $false; $problemSince = $null
+            # Паузы между перезапусками сбрасываются только после долгой стабильной работы:
+            # иначе туннель, который умирает через 10-20 с после каждого перезапуска,
+            # перезапускался бы каждые ~30 с без конца.
+            if ($restartsInRow -gt 0 -and ($t - $healthySince).TotalSeconds -ge $StableResetSec) { $restartsInRow = 0 }
         }
-        elseif (-not $problemSince) {
-            $problemSince = $t
+        else {
+            $healthySince = $null
+            if (-not $problemSince) { $problemSince = $t }
         }
 
         $reason = $null
@@ -195,31 +381,47 @@ while ($true) {
         }
 
         if ($reason -and $t -ge $graceUntil) {
-            $gw = Get-UplinkGateway
-            if (-not $gw -or -not (Test-AnyPing @($gw) 800)) {
+            $netIssueAgo = ($t - $lastNetIssue).TotalSeconds
+            if ($netIssue) {
                 if (-not $localIssueLogged) {
                     Write-Log "Проблема ($reason), но не отвечает и шлюз Wi-Fi — дело в самой сети, перезапуск туннеля не поможет."
                     $localIssueLogged = $true
                 }
                 $fails = 0; $dnsFails = 0
             }
+            elseif ($netIssueAgo -lt $NetSettleSec) {
+                # Wi-Fi только что переподключался: туннелю нужно несколько секунд, чтобы
+                # восстановиться самому. Если не восстановится — перезапуск через NetSettleSec.
+                if (-not $settleLogged) {
+                    Write-Log ('Проблема ({0}) сразу после перебоя Wi-Fi ({1} с назад) — жду до {2} с, туннель обычно восстанавливается сам.' -f $reason, [int]$netIssueAgo, $NetSettleSec)
+                    $settleLogged = $true
+                }
+            }
             else {
-                Write-Log "Перезапускаю туннель: $reason."
-                try {
-                    Restart-Service -Name $SvcName -Force -ErrorAction Stop
+                $ep = if ($peer -and $peer.Endpoint) { $peer.Endpoint } else { '?' }
+                $gwText = if (-not $gwEverOk) { 'не отвечает на ping (как обычно)' } else { 'отвечает' }
+                $netText = if ($lastNetIssue -eq [datetime]::MinValue) { 'не было' } else { '{0} с назад' -f [int]$netIssueAgo }
+                Write-Log "Перезапускаю туннель: $reason. Сервер $ep, шлюз Wi-Fi $gwText, перебой Wi-Fi: $netText."
+                $err = Restart-Tunnel
+                $restartsInRow++; $hourRestarts++; $problemRestarts++
+                if ($err) {
+                    Write-Log "Не удалось перезапустить туннель: $err. Буду поднимать его снова: через 5, 15, 30, 60 с и дальше раз в минуту."
+                    $recover = @{ Since = Get-Date; Attempt = 0; NextAt = (Get-Date).AddSeconds($RecoverDelays[0]); Removed = $false }
+                }
+                else {
                     Write-Log 'Туннель перезапущен.'
                 }
-                catch { Write-Log "Не удалось перезапустить туннель: $_" }
-
-                $restartsInRow++
                 # Если проблема не уходит, перезапускаем всё реже: 15 с, 30 с, ... до 5 минут
                 $grace = [math]::Min($GraceBaseSec * [math]::Pow(2, $restartsInRow - 1), 300)
                 $graceUntil = (Get-Date).AddSeconds($grace)
-                $fails = 0; $dnsFails = 0; $prevRx = $null
+                $fails = 0; $dnsFails = 0; $prevRx = $null; $dnsServerAt = [datetime]::MinValue
+                $settleLogged = $false
             }
         }
     }
 
     $left = $IntervalSec - ((Get-Date) - $t).TotalSeconds
+    if ($left -lt 0) { $left = 0 }
+    $expectedNext = (Get-Date).AddSeconds($left)
     if ($left -gt 0) { Start-Sleep -Milliseconds ([int]($left * 1000)) }
 }

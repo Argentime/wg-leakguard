@@ -20,6 +20,8 @@
 | DNS-серверы адаптера туннеля переприменяются теми же значениями | OnNetwork | — | Не требуется |
 | Профили брандмауэра `LogBlocked`, `LogMaxSizeKilobytes` | tools/Watch-WgTunnel (на время работы) | в памяти | Сам монитор в `finally` |
 | Служба туннеля `WireGuardTunnel$<имя>` установлена/запущена | Enable | — | Не опускается (пользователь сам) |
+| Служба туннеля переустановлена (`/uninstalltunnelservice` + `/installtunnelservice` из конфигурации клиента) после сбоя перезапуска | Watchdog | конфигурация в клиенте WireGuard | Не требуется (то же, что Activate в клиенте) |
+| `hosts.lock` (пустой файл-очередь для записи hosts), `state.json.tmp` (мгновение при записи) | Update-hosts, Enable | — | Остаются в каталоге состояния, безвредны |
 | `warp-cli disconnect` при поднятом туннеле | OnNetwork, Enable | — | Пользователь включает WARP вручную |
 
 ## Наследие старых версий (только удаляется/восстанавливается)
@@ -29,6 +31,7 @@
 | NRPT-правило `.` → DNS туннеля, `Comment 'WG-LeakGuard'` | Enable (`Remove-DnsPin`), Disable |
 | `warp.json`: старые версии останавливали службу WARP и ставили ручной запуск | Enable (`Restore-HostWarpService` возвращает тип запуска), Disable |
 | Правило `WG-LeakGuard-Client` по программе `wireguard.exe` | Пересоздаётся по портам только при Disable → Enable |
+| Вложенный (повреждённый) `browser-policy.json` версий до 01.12.2026 | Enable и Disable разворачивают; Enable пересохраняет плоским |
 
 ## Логи
 
