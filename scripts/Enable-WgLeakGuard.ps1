@@ -92,6 +92,88 @@ $Lan = @(
 
 function Write-Step([string]$Text) { Write-Host "`n== $Text ==" -ForegroundColor Cyan }
 
+function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+    # При $ErrorActionPreference = 'Stop' PowerShell 5.1 превращает любую строку, которую
+    # внешняя программа пишет в stderr (при 2>&1), в исключение. Вызываем с 'Continue'
+    # и возвращаем весь вывод одной строкой.
+    $old = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { return ((& $Exe @Arguments 2>&1 | ForEach-Object { "$_" }) -join "`n") }
+    finally { $ErrorActionPreference = $old }
+}
+
+function Save-State($State) {
+    # Через временный файл: прерванная запись не оставит повреждённый state.json
+    New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
+    $tmp = "$StateFile.tmp"
+    $State | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $tmp -Encoding UTF8
+    Move-Item -LiteralPath $tmp -Destination $StateFile -Force
+}
+
+function Get-TunnelSource {
+    # Откуда поставить службу туннеля, если её нет: конфиг, импортированный в клиент
+    # (так туннель виден в окне WireGuard), или -ConfigPath с тем же именем
+    $dpapi = Join-Path $env:ProgramFiles "WireGuard\Data\Configurations\$TunnelName.conf.dpapi"
+    if (Test-Path -LiteralPath $dpapi) { return $dpapi }
+    if ($ConfigPath -and [IO.Path]::GetFileNameWithoutExtension($ConfigPath) -eq $TunnelName) { return $ConfigPath }
+    return $null
+}
+
+function Assert-TunnelExists {
+    # Проверка ДО включения блокировки: с неверным именем туннель не поднимется,
+    # и пользователь остался бы без интернета
+    if (Get-Service -Name "WireGuardTunnel`$$TunnelName" -ErrorAction SilentlyContinue) { return }
+    if (Get-TunnelSource) { return }
+    $known = @()
+    try {
+        $known += @(Get-ChildItem -LiteralPath (Join-Path $env:ProgramFiles 'WireGuard\Data\Configurations') -Filter '*.conf.dpapi' -ErrorAction Stop |
+            ForEach-Object { $_.Name -replace '\.conf\.dpapi$' })
+    }
+    catch { }
+    $known += @(Get-Service -Name 'WireGuardTunnel$*' -ErrorAction SilentlyContinue |
+        ForEach-Object { $_.Name -replace '^WireGuardTunnel\$' })
+    $known = @($known | Sort-Object -Unique)
+    $list = if ($known.Count) { "Туннели в клиенте WireGuard: $($known -join ', ')." } else { 'В клиенте WireGuard не найдено ни одного туннеля — сначала импортируйте в него конфиг (Import tunnel(s) from file).' }
+    throw "Туннель '$TunnelName' не найден. $list Исправьте имя в -TunnelName. Защита не включалась, ничего не изменено."
+}
+
+function Expand-BackupItem($Item, [ref]$Corrupted, $Into) {
+    foreach ($x in @($Item)) {
+        if ($null -eq $x) { continue }
+        if ($x -is [array]) { $Corrupted.Value = $true; Expand-BackupItem $x $Corrupted $Into; continue }
+        if ($x.PSObject.Properties['Key'] -and $x.Key) {
+            if (-not $Into.Contains([string]$x.Key)) { $Into[[string]$x.Key] = $x }
+        }
+        else {
+            $Corrupted.Value = $true
+            if ($x.PSObject.Properties['value']) { Expand-BackupItem $x.value $Corrupted $Into }
+        }
+    }
+}
+
+function Read-BrowserPolicyBackup([string]$Path) {
+    # Прежние версии из-за особенности PowerShell 5.1 (ConvertFrom-Json отдаёт массив одним
+    # объектом) сохраняли этот файл вложенным: {"value":[…],"Count":N}. Разворачиваем такие
+    # вложения; первая запись для каждого ключа — самая ранняя, то есть исходная.
+    $into = [ordered]@{}; $bad = $false
+    if (Test-Path -LiteralPath $Path) {
+        $data = Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json
+        Expand-BackupItem $data ([ref]$bad) $into
+    }
+    $entries = foreach ($e in $into.Values) {
+        $existed = [bool]$e.Existed
+        # В повреждённом файле «исходное» значение 0 почти наверняка записано уже после нашего
+        # изменения (0 — то, что ставит сама защита): считаем, что значения не было.
+        if ($bad -and $existed -and $null -ne $e.Value -and [int]$e.Value -eq 0) { $existed = $false }
+        [pscustomobject]@{
+            Key     = [string]$e.Key
+            Existed = $existed
+            Value   = if ($existed) { [int]$e.Value } else { $null }
+        }
+    }
+    return [pscustomobject]@{ Entries = @($entries); Corrupted = $bad }
+}
+
 # --- Проверки ---------------------------------------------------------------
 if (-not (Test-Path -LiteralPath $WireGuardExe)) {
     throw "Не найден клиент: $WireGuardExe. Укажите путь через -WireGuardExe."
@@ -177,34 +259,48 @@ if (-not $TunnelAddress) { throw 'Не удалось определить ад�
 foreach ($a in $TunnelAddress) { [void][System.Net.IPAddress]::Parse($a) }
 
 # ============================================================================
-function Enable-Protection {
+function Enable-Protection($State) {
+    # $State — файл состояния незавершённого прошлого включения (тогда исходные настройки
+    # уже сохранены в нём и заново не снимаются) или $null при первом включении.
     Write-Host "Адрес(а) туннеля : $($TunnelAddress -join ', ')"
     Write-Host ("Порт сервера     : " + $(if ($EndpointPort) { $EndpointPort } else { 'любой' }))
 
-    # Сохраняем исходное состояние
-    $profiles = Get-NetFirewallProfile -PolicyStore PersistentStore | ForEach-Object {
-        [pscustomobject]@{
-            Name                  = [string]$_.Name
-            Enabled               = [string]$_.Enabled
-            DefaultOutboundAction = [string]$_.DefaultOutboundAction
+    if (-not $State) {
+        # Сохраняем исходное состояние
+        $profiles = Get-NetFirewallProfile -PolicyStore PersistentStore | ForEach-Object {
+            [pscustomobject]@{
+                Name                  = [string]$_.Name
+                Enabled               = [string]$_.Enabled
+                DefaultOutboundAction = [string]$_.DefaultOutboundAction
+            }
         }
+        # Блок-правила сильнее разрешающих, поэтому: исходящее по умолчанию = Block,
+        # а чужие разрешающие исходящие правила временно выключаются.
+        $rulesToDisable = @(
+            Get-NetFirewallRule -PolicyStore PersistentStore -Direction Outbound -Action Allow -Enabled True -ErrorAction SilentlyContinue |
+                Where-Object { $_.Group -ne $Group } |
+                Select-Object -ExpandProperty Name
+        )
+        # Completed = $false до самого конца: если включение прервётся, следующий запуск
+        # увидит это и доведёт дело до конца, а не напишет «защита уже включена»
+        $State = [pscustomobject]@{
+            Created       = (Get-Date).ToString('s')
+            Profiles      = @($profiles)
+            DisabledRules = $rulesToDisable
+            Completed     = $false
+        }
+        Save-State $State
     }
-    # Блок-правила сильнее разрешающих, поэтому: исходящее по умолчанию = Block,
-    # а чужие разрешающие исходящие правила временно выключаются.
-    $rulesToDisable = @(
-        Get-NetFirewallRule -PolicyStore PersistentStore -Direction Outbound -Action Allow -Enabled True -ErrorAction SilentlyContinue |
-            Where-Object { $_.Group -ne $Group } |
-            Select-Object -ExpandProperty Name
-    )
-
-    New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
-    [pscustomobject]@{
-        Created       = (Get-Date).ToString('s')
-        Profiles      = @($profiles)
-        DisabledRules = $rulesToDisable
-    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $StateFile -Encoding UTF8
+    $rulesToDisable = @($State.DisabledRules | Where-Object { $_ })
 
     try {
+        # Остатки прерванного включения (правила с теми же именами) — удаляем и создаём заново
+        $core = 'WG-LeakGuard-LAN', 'WG-LeakGuard-Tunnel', 'WG-LeakGuard-Client', 'WG-LeakGuard-Client-In',
+                'WG-LeakGuard-DNS-UDP', 'WG-LeakGuard-DNS-TCP', 'WG-LeakGuard-DNS-WG-UDP', 'WG-LeakGuard-DNS-WG-TCP'
+        Get-NetFirewallRule -Group $Group -ErrorAction SilentlyContinue |
+            Where-Object { $core -contains $_.Name } |
+            Remove-NetFirewallRule
+
         $common = @{ Group = $Group; Direction = 'Outbound'; Action = 'Allow'; Profile = 'Any'; Enabled = 'True' }
 
         New-NetFirewallRule @common -Name 'WG-LeakGuard-LAN' -DisplayName 'WG-LeakGuard: LAN' `
@@ -241,9 +337,19 @@ function Enable-Protection {
             }
         }
 
-        if ($rulesToDisable.Count) { Disable-NetFirewallRule -Name $rulesToDisable }
+        if ($rulesToDisable.Count) {
+            # Только существующие: за время прерванного включения правило могли удалить
+            $wanted = [System.Collections.Generic.HashSet[string]]::new([string[]]$rulesToDisable)
+            $names = @(Get-NetFirewallRule -PolicyStore PersistentStore -ErrorAction SilentlyContinue |
+                Where-Object { $wanted.Contains($_.Name) } |
+                Select-Object -ExpandProperty Name)
+            if ($names.Count) { Disable-NetFirewallRule -Name $names }
+        }
 
         Set-NetFirewallProfile -Profile Domain, Private, Public -Enabled True -DefaultOutboundAction Block
+
+        $State | Add-Member -NotePropertyName Completed -NotePropertyValue $true -Force
+        Save-State $State
     }
     catch {
         throw "Ошибка при включении защиты: $_`nЗапустите скрипт отключения, чтобы откатить частичные изменения."
@@ -380,8 +486,12 @@ function Set-BrowserDnsPolicy {
         @{ Name = 'Brave';  Exe = 'brave.exe';  Key = 'HKLM:\SOFTWARE\Policies\BraveSoftware\Brave' }
     )
     $backupFile = Join-Path $StateDir 'browser-policy.json'
-    $backup = @()
-    if (Test-Path -LiteralPath $backupFile) { $backup = @(Get-Content -LiteralPath $backupFile -Raw | ConvertFrom-Json) }
+    $bk = Read-BrowserPolicyBackup $backupFile
+    $backup = [System.Collections.Generic.List[object]]::new()
+    foreach ($e in $bk.Entries) { $backup.Add($e) }
+    if ($bk.Corrupted) {
+        Write-Host 'Файл с исходными настройками браузеров был повреждён прежней версией скрипта — исправлен.' -ForegroundColor Yellow
+    }
 
     $applied = @()
     foreach ($b in $browsers) {
@@ -392,11 +502,11 @@ function Set-BrowserDnsPolicy {
         # Исходное значение сохраняем один раз — до первого изменения
         if (-not ($backup | Where-Object { $_.Key -eq $b.Key })) {
             $cur = Get-ItemProperty -LiteralPath $b.Key -Name BuiltInDnsClientEnabled -ErrorAction SilentlyContinue
-            $backup += [pscustomobject]@{
+            $backup.Add([pscustomobject]@{
                 Key     = $b.Key
                 Existed = [bool]$cur
                 Value   = if ($cur) { [int]$cur.BuiltInDnsClientEnabled } else { $null }
-            }
+            })
         }
         if (-not (Test-Path -LiteralPath $b.Key)) { New-Item -Path $b.Key -Force | Out-Null }
         New-ItemProperty -LiteralPath $b.Key -Name BuiltInDnsClientEnabled -PropertyType DWord -Value 0 -Force | Out-Null
@@ -405,7 +515,8 @@ function Set-BrowserDnsPolicy {
 
     if ($backup.Count) {
         New-Item -ItemType Directory -Path $StateDir -Force | Out-Null
-        ConvertTo-Json -InputObject @($backup) | Set-Content -LiteralPath $backupFile -Encoding UTF8
+        # -InputObject с массивом: в 5.1 так сохраняется плоский JSON-массив записей
+        ConvertTo-Json -InputObject $backup.ToArray() -Depth 3 | Set-Content -LiteralPath $backupFile -Encoding UTF8
     }
     if ($applied.Count) {
         Write-Host "Браузеры ($($applied -join ', ')) резолвят имена через Windows. Перезапустите их, чтобы настройка подействовала." -ForegroundColor Green
@@ -536,8 +647,8 @@ function Start-Tunnel {
         return
     }
     if ($Use.WARP -and (Test-Path -LiteralPath $WarpCli)) {
-        if ((& $WarpCli --accept-tos status 2>&1 | Out-String) -match 'Status update:\s*Connect(ed|ing)') {
-            & $WarpCli --accept-tos disconnect 2>&1 | Out-Null
+        if ((Invoke-Native $WarpCli @('--accept-tos', 'status')) -match 'Status update:\s*Connect(ed|ing)') {
+            [void](Invoke-Native $WarpCli @('--accept-tos', 'disconnect'))
             Write-Host 'Cloudflare WARP отключён на время работы туннеля.' -ForegroundColor Green
         }
     }
@@ -545,12 +656,8 @@ function Start-Tunnel {
         Start-Service -Name $svcName
     }
     else {
-        # Конфиг, импортированный в клиент (так туннель будет виден в окне WireGuard)
-        $dpapi = Join-Path $env:ProgramFiles "WireGuard\Data\Configurations\$TunnelName.conf.dpapi"
-        if (Test-Path -LiteralPath $dpapi) { $src = $dpapi }
-        elseif ($ConfigPath -and [IO.Path]::GetFileNameWithoutExtension($ConfigPath) -eq $TunnelName) { $src = $ConfigPath }
-        else { throw "Туннель '$TunnelName' не найден в клиенте WireGuard. Проверьте имя в -TunnelName." }
-
+        $src = Get-TunnelSource
+        if (-not $src) { throw "Туннель '$TunnelName' не найден в клиенте WireGuard. Проверьте имя в -TunnelName." }
         Start-Process -FilePath $WireGuardExe -ArgumentList '/installtunnelservice', "`"$src`"" -Wait
     }
 
@@ -566,6 +673,15 @@ function Start-Tunnel {
 }
 # ============================================================================
 
+# 0. Туннель с таким именем должен существовать — проверяем до любых изменений
+if ($TunnelName) { Assert-TunnelExists }
+
+$state = $null
+if (Test-Path -LiteralPath $StateFile) {
+    try { $state = Get-Content -LiteralPath $StateFile -Raw | ConvertFrom-Json }
+    catch { throw "Файл состояния повреждён ($StateFile). Запустите отключение защиты, затем снова включение." }
+}
+
 # 1. Адреса сервера в hosts. При первом запуске защита ещё выключена и DNS доступен;
 #    при повторных запусках это сработает, только если туннель уже поднят.
 if ($ConfigPath) {
@@ -575,11 +691,16 @@ if ($ConfigPath) {
 
 # 2. Защита
 Write-Step 'Защита'
-if (Test-Path -LiteralPath $StateFile) {
-    Write-Host 'Защита уже включена, основные правила не меняю.' -ForegroundColor Yellow
+if (-not $state) {
+    Enable-Protection
+}
+elseif ($state.Completed -eq $false) {
+    # Файлы состояния прежних версий поля Completed не имеют — они считаются завершёнными
+    Write-Host 'Прошлое включение защиты не завершилось — довожу до конца.' -ForegroundColor Yellow
+    Enable-Protection $state
 }
 else {
-    Enable-Protection
+    Write-Host 'Защита уже включена, основные правила не меняю.' -ForegroundColor Yellow
 }
 
 Write-Step 'Исключения для программ'
