@@ -141,7 +141,10 @@ if (-not (Test-Path -LiteralPath $StateFile)) { exit 0 }   # защита вык
 
 # Журнал не должен расти бесконечно
 if ((Test-Path -LiteralPath $LogFile) -and (Get-Item -LiteralPath $LogFile).Length -gt 1MB) {
-    Get-Content -LiteralPath $LogFile -Tail 2000 | Set-Content -LiteralPath $LogFile -Encoding UTF8
+    # Сначала читаем хвост целиком, потом пишем: чтение и запись одного файла в конвейере
+    # конфликтуют («файл занят»)
+    $tail = @(Get-Content -LiteralPath $LogFile -Tail 2000)
+    Set-Content -LiteralPath $LogFile -Value $tail -Encoding UTF8
 }
 
 Start-Sleep -Seconds 3   # даём сети и туннелю устояться
@@ -157,7 +160,8 @@ if ($ManageWarp) {
 
 # --- 3. Адреса сервера в hosts ---
 try {
-    $out = (& $HostsUpdater -ConfigPath $ConfigPath -AllowTempDns *>&1 | Out-String).Trim()
+    # -Width: иначе длинная строка с адресами переносится по ширине консоли и рвёт журнал
+    $out = (& $HostsUpdater -ConfigPath $ConfigPath -AllowTempDns *>&1 | Out-String -Width 4096).Trim()
     Write-Log "hosts: $out"
 }
 catch { Write-Log "hosts: ошибка: $_" }
