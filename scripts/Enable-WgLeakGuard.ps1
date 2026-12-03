@@ -9,7 +9,8 @@
     3. настраивает DNS Windows и браузеров, регистрирует фоновые задачи
        (обновление адресов сервера, реакция на смену сети, сторож туннеля);
     4. поднимает туннель (если указан -TunnelName) и применяет сетевые настройки
-       (доверенная Wi-Fi сеть, WARP, DNS туннеля).
+       (доверенная Wi-Fi сеть, WARP, DNS туннеля). В доверенной Wi-Fi туннель затем
+       опускается (см. -KeepTunnelOnTrustedWifi) и сам поднимается при уходе из неё.
   Повторный запуск безопасен: уже сделанные шаги пропускаются, исключения и задачи
   обновляются.
 
@@ -56,6 +57,10 @@ param(
     # защита трафик не блокирует. Пустая строка — доверенных сетей нет.
     [string]$TrustedWifi = 'InnoWarsaw',
 
+    # Не опускать туннель в доверенной Wi-Fi (по умолчанию опускается: там он не нужен;
+    # поднять вручную можно кнопкой Activate в клиенте WireGuard)
+    [switch]$KeepTunnelOnTrustedWifi,
+
     # Нестандартные пути установки (обычно не нужны)
     [string]$TailscaleExe  = (Join-Path $env:ProgramFiles 'Tailscale\tailscaled.exe'),
     [string]$RadminDir     = (Join-Path ${env:ProgramFiles(x86)} 'Radmin VPN'),
@@ -81,6 +86,7 @@ $StateFile    = Join-Path $StateDir 'state.json'
 $HostsUpdater = Join-Path $PSScriptRoot 'Update-WgEndpointHosts.ps1'
 $NetScript    = Join-Path $PSScriptRoot 'WgLeakGuard-OnNetwork.ps1'
 $DogScript    = Join-Path $PSScriptRoot 'WgLeakGuard-Watchdog.ps1'
+$TrustedTunnelFile = Join-Path $StateDir 'trusted-tunnel.json'   # туннель опущен в доверенной сети
 
 $WslCreatorId = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'   # идентификатор WSL в брандмауэре Hyper-V
 
@@ -602,6 +608,7 @@ function Register-NetworkTask {
     if ($TunnelName)  { $arg += " -TunnelName `"$TunnelName`"" }
     if ($TrustedWifi) { $arg += " -TrustedWifi `"$TrustedWifi`"" }
     if ($Use.WARP)    { $arg += ' -ManageWarp' }
+    if ($KeepTunnelOnTrustedWifi) { $arg += ' -KeepTunnelOnTrustedWifi' }
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
 
     $cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
@@ -729,6 +736,9 @@ if ($ConfigPath -and (Test-Path -LiteralPath $StateFile)) {
 # 4. Туннель
 if ($TunnelName) {
     Write-Step 'Туннель'
+    # Ярлык включения поднимает туннель — правило доверенной сети применяется заново:
+    # если компьютер в доверенной Wi-Fi, шаг «Сеть» ниже снова опустит туннель
+    if (Test-Path -LiteralPath $TrustedTunnelFile) { Remove-Item -LiteralPath $TrustedTunnelFile -Force }
     $needHosts = $EndpointHost -and -not ($EndpointHost -as [System.Net.IPAddress])
     if ($needHosts -and -not (Test-HostsEntry)) {
         Write-Host 'Туннель сейчас не поднимаю: адреса сервера ещё неизвестны. Подключитесь к сети и поднимите туннель (этим же ярлыком или в клиенте WireGuard).' -ForegroundColor Yellow
@@ -745,5 +755,6 @@ if ($ConfigPath) {
     if ($TunnelName)  { $netArgs.TunnelName  = $TunnelName }
     if ($TrustedWifi) { $netArgs.TrustedWifi = $TrustedWifi }
     if ($Use.WARP)    { $netArgs.ManageWarp  = $true }
+    if ($KeepTunnelOnTrustedWifi) { $netArgs.KeepTunnelOnTrustedWifi = $true }
     & $NetScript @netArgs
 }
