@@ -21,7 +21,8 @@
   Если перезапуск не удался (служба не запустилась), сторож продолжает поднимать туннель:
   через 5, 15, 30, 60 с и дальше раз в минуту; с третьей попытки — переустанавливает
   службу туннеля из конфигурации клиента WireGuard (как кнопка Activate в клиенте).
-  Если туннель опущен вручную — ничего не делает.
+  Если туннель опущен вручную или опущен задачей смены сети в доверенной Wi-Fi
+  (метка trusted-tunnel.json) — ничего не делает.
   Журнал: C:\ProgramData\WG-LeakGuard\watchdog.log
 #>
 [CmdletBinding()]
@@ -50,6 +51,7 @@ $WgExe     = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
 $WgGui     = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
 $DpapiConf = Join-Path $env:ProgramFiles "WireGuard\Data\Configurations\$TunnelName.conf.dpapi"
 $SvcName   = "WireGuardTunnel`$$TunnelName"
+$TrustedTunnelFile = Join-Path $StateDir 'trusted-tunnel.json'   # туннель опущен в доверенной сети
 $AliveRxBytes  = 2048              # столько принятых байт за интервал = трафик точно идёт
 $GraceBaseSec  = 15                # после перезапуска даём туннелю подняться
 $GraceMaxSec   = 120               # самая длинная пауза между перезапусками
@@ -290,6 +292,11 @@ while ($true) {
             $recover = $null
             $graceUntil = $t.AddSeconds($GraceBaseSec)
             $fails = 0; $dnsFails = 0; $prevRx = $null; $dnsServerAt = [datetime]::MinValue
+        }
+        elseif (-not $svc -and (Test-Path -LiteralPath $TrustedTunnelFile)) {
+            # Туннель опустила задача смены сети: компьютер в доверенной сети
+            Write-Log 'Туннель опущен в доверенной сети — не пытаюсь его поднять.'
+            $recover = $null
         }
         elseif (-not $svc -and -not $recover.Removed) {
             # Службу удалили не мы — значит, туннель выключили в клиенте WireGuard
