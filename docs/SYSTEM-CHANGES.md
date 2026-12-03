@@ -15,7 +15,9 @@
 | `endpoint-cache.json` (последние IP сервера) | Update-hosts | — | **Не удаляется намеренно** (старт без сети) |
 | `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DisableSmartNameResolution = 1` | Enable | `dns-policy.json` | Disable (значение или удаление; пустой ключ удаляется) |
 | `HKLM\SOFTWARE\Policies\{Google\Chrome, Microsoft\Edge, BraveSoftware\Brave}\BuiltInDnsClientEnabled = 0` (только установленные, по App Paths) | Enable | `browser-policy.json` | Disable |
-| Задачи `WG-LeakGuard endpoint`, `network`, `watchdog` | Enable | — | Disable (stop + unregister) |
+| Служба `WgLeakGuard` (автозапуск, LocalSystem, перезапуск при сбое через 60 с) | Enable (при каждом запуске пересобирает и перезапускает) | — | Disable (stop + `sc.exe delete`) |
+| Каталог `C:\Program Files\WG-LeakGuard\` (`WgLeakGuardService.exe`, `service.conf`) | Enable | — | Disable удаляет каталог |
+| Задачи `WG-LeakGuard endpoint`, `network`, `watchdog` — только если службу установить не удалось (и у прежних версий) | Enable | — | Enable удаляет при установке службы; Disable (stop + unregister) |
 | Метрика интерфейса туннеля = 1, прочих (<10) = 10 | OnNetwork | — | **Не откатывается** (безвредно, программы восстанавливают сами) |
 | DNS-серверы адаптера туннеля переприменяются теми же значениями | OnNetwork | — | Не требуется |
 | Профили брандмауэра `LogBlocked`, `LogMaxSizeKilobytes` | tools/Watch-WgTunnel (на время работы) | в памяти | Сам монитор в `finally` |
@@ -39,4 +41,5 @@
 
 - `network-events.log` — OnNetwork (обрезка до 2000 строк при >1 МБ)
 - `watchdog.log` — сторож (то же)
+- `service.log` — служба: запуски скриптов, коды выхода, ошибки (то же)
 - `C:\Windows\System32\LogFiles\Firewall\pfirewall.log` — только когда включено логирование

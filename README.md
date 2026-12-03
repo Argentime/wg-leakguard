@@ -12,7 +12,7 @@ Radmin VPN, виртуальные машины (VMware, VirtualBox, WSL) и Clo
    - `scripts\Enable-WgLeakGuard.ps1` → переименуйте в `enable-vpn-shield.ps1`
    - `scripts\Disable-WgLeakGuard.ps1` → переименуйте в `disable-vpn-shield.ps1`
    - `scripts\Update-WgEndpointHosts.ps1`, `scripts\WgLeakGuard-OnNetwork.ps1`,
-     `scripts\WgLeakGuard-Watchdog.ps1` — **без переименования**
+     `scripts\WgLeakGuard-Watchdog.ps1`, `scripts\WgLeakGuard-Service.cs` — **без переименования**
    - свой конфиг WireGuard как `C:\Scripts\InnoWarsaw.conf`
 2. В клиенте WireGuard: «Изменить» туннель → снимите галку «Block untunneled traffic
    (kill-switch)», в секцию `[Peer]` добавьте `PersistentKeepalive = 25`.
@@ -33,6 +33,8 @@ Radmin VPN, виртуальные машины (VMware, VirtualBox, WSL) и Clo
 - **Ярлык включения** включает защиту и поднимает туннель. Нажимать можно в любой момент
   повторно — например, просто чтобы поднять туннель.
 - Защита сохраняется после перезагрузки, пока не нажат ярлык отключения.
+- В фоне работает служба Windows **WG-LeakGuard** (её ставит ярлык включения): следит за
+  туннелем, сменой сети и адресом VPN-сервера — в том числе в режиме энергосбережения.
 - Туннель можно опускать и поднимать как обычно, кнопками в клиенте WireGuard.
 - **В доверенной Wi-Fi (InnoWarsaw) туннель опускается сам** — там он не нужен, а из офисной
   сети может и не подключаться. Если он всё же нужен — нажмите Activate в клиенте WireGuard:
@@ -59,7 +61,7 @@ Radmin VPN, виртуальные машины (VMware, VirtualBox, WSL) и Clo
 
 ## Если что-то не работает
 
-- Журналы: `C:\ProgramData\WG-LeakGuard\watchdog.log` и `network-events.log`.
+- Журналы: `C:\ProgramData\WG-LeakGuard\watchdog.log`, `network-events.log` и `service.log`.
 - Проверка DNS: `powershell -ExecutionPolicy Bypass -File C:\Scripts\Test-WgDns.ps1 -Minutes 15`
   (из папки `tools`).
 - Монитор обрывов на рабочий день: `tools\Watch-WgTunnel.ps1 -Hours 8`, в конце — ZIP для отправки.

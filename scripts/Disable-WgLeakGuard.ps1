@@ -2,7 +2,8 @@
 <#
 .SYNOPSIS
   Отключает защиту WG-LeakGuard и возвращает всё, что меняло включение:
-    1. удаляет фоновые задачи (адреса сервера, смена сети, сторож туннеля);
+    1. удаляет службу WG-LeakGuard (папка C:\Program Files\WG-LeakGuard) и фоновые задачи
+       прежних версий (адреса сервера, смена сети, сторож туннеля);
     2. брандмауэр: исходные настройки профилей, чужие правила включаются обратно,
        правила WG-LeakGuard удаляются (в том числе правило для WSL);
     3. DNS Windows (DisableSmartNameResolution) и политики DNS браузеров — исходные значения;
@@ -75,7 +76,29 @@ function Remove-EmptyPolicyKey([string]$Key) {
     if ($k -and -not $k.ValueCount -and -not $k.SubKeyCount) { Remove-Item -LiteralPath $Key -ErrorAction SilentlyContinue }
 }
 
-# --- 1. Фоновые задачи (первыми — чтобы не вмешивались в откат) ----------------
+# --- 1. Служба и фоновые задачи (первыми — чтобы не вмешивались в откат) -------
+Invoke-Step 'Служба WG-LeakGuard' {
+    $svcName = 'WgLeakGuard'
+    if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+        # Остановка службы завершает и запущенные ею скрипты (сторож и др.)
+        Stop-Service -Name $svcName -Force -ErrorAction SilentlyContinue
+        # 'Continue': иначе PowerShell 5.1 превращает вывод sc.exe в stderr в исключение
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        try { $null = & sc.exe delete $svcName 2>&1 } finally { $ErrorActionPreference = $old }
+        for ($i = 0; $i -lt 40 -and (Get-Service -Name $svcName -ErrorAction SilentlyContinue); $i++) {
+            Start-Sleep -Milliseconds 250
+        }
+        if (Get-Service -Name $svcName -ErrorAction SilentlyContinue) {
+            throw 'служба помечена на удаление, но ещё существует — исчезнет после перезагрузки'
+        }
+        Write-Host 'Служба WG-LeakGuard удалена.' -ForegroundColor Green
+    }
+    $svcDir = Join-Path $env:ProgramFiles 'WG-LeakGuard'
+    if (Test-Path -LiteralPath $svcDir) {
+        Remove-Item -LiteralPath $svcDir -Recurse -Force
+    }
+}
+
 Invoke-Step 'Фоновые задачи' {
     foreach ($t in $TaskNames) {
         if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {

@@ -6,16 +6,18 @@
     2. включает защиту: весь исходящий трафик блокируется, кроме LAN, туннеля WireGuard
        и исключений для установленных программ (Tailscale, Radmin VPN, VMware,
        VirtualBox, WSL, Cloudflare WARP) — они находятся и включаются автоматически;
-    3. настраивает DNS Windows и браузеров, регистрирует фоновые задачи
-       (обновление адресов сервера, реакция на смену сети, сторож туннеля);
+    3. настраивает DNS Windows и браузеров, устанавливает службу WG-LeakGuard для фоновой
+       работы (обновление адресов сервера, реакция на смену сети, сторож туннеля).
+       Служба, а не задачи планировщика: при энергосбережении Windows задачи не запускаются.
+       Если службу собрать не удалось — фоновая работа на задачах планировщика, как раньше;
     4. поднимает туннель (если указан -TunnelName) и применяет сетевые настройки
        (доверенная Wi-Fi сеть, WARP, DNS туннеля). В доверенной Wi-Fi туннель затем
        опускается (см. -KeepTunnelOnTrustedWifi) и сам поднимается при уходе из неё.
   Повторный запуск безопасен: уже сделанные шаги пропускаются, исключения и задачи
   обновляются.
 
-  Рядом со скриптом должны лежать Update-WgEndpointHosts.ps1, WgLeakGuard-OnNetwork.ps1
-  и WgLeakGuard-Watchdog.ps1.
+  Рядом со скриптом должны лежать Update-WgEndpointHosts.ps1, WgLeakGuard-OnNetwork.ps1,
+  WgLeakGuard-Watchdog.ps1 и WgLeakGuard-Service.cs (исходник службы).
 
 .EXAMPLE
   .\enable-vpn-shield.ps1 -ConfigPath C:\Scripts\InnoWarsaw.conf -TunnelName InnoWarsaw
@@ -87,6 +89,11 @@ $HostsUpdater = Join-Path $PSScriptRoot 'Update-WgEndpointHosts.ps1'
 $NetScript    = Join-Path $PSScriptRoot 'WgLeakGuard-OnNetwork.ps1'
 $DogScript    = Join-Path $PSScriptRoot 'WgLeakGuard-Watchdog.ps1'
 $TrustedTunnelFile = Join-Path $StateDir 'trusted-tunnel.json'   # туннель опущен в доверенной сети
+$SvcName      = 'WgLeakGuard'
+$SvcDir       = Join-Path $env:ProgramFiles 'WG-LeakGuard'   # писать туда может только администратор
+$SvcExe       = Join-Path $SvcDir 'WgLeakGuardService.exe'
+$SvcConf      = Join-Path $SvcDir 'service.conf'
+$SvcSource    = Join-Path $PSScriptRoot 'WgLeakGuard-Service.cs'
 
 $WslCreatorId = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'   # идентификатор WSL в брандмауэре Hyper-V
 
@@ -465,7 +472,7 @@ function Test-HostsEntry {
 function Confirm-EndpointInHosts {
     if (-not $EndpointHost -or ($EndpointHost -as [System.Net.IPAddress])) { return }
     if (-not (Test-HostsEntry)) {
-        Write-Warning "Адресов $EndpointHost в hosts пока нет (нет сети и кэша). Как только появится сеть, задача '$NetTaskName' запишет их сама, и туннель можно будет поднять."
+        Write-Warning "Адресов $EndpointHost в hosts пока нет (нет сети и кэша). Как только появится сеть, защита запишет их сама, и туннель можно будет поднять."
     }
 }
 
@@ -588,8 +595,109 @@ function Test-LanNameResolution {
     }
 }
 
+# Аргументы powershell.exe для фоновых скриптов — одни и те же для службы и задач планировщика
+function Get-HostsArgs {
+    "-NoProfile -ExecutionPolicy Bypass -File `"$HostsUpdater`" -ConfigPath `"$ConfigPath`""
+}
+
+function Get-NetworkArgs {
+    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$NetScript`" -ConfigPath `"$ConfigPath`""
+    if ($TunnelName)  { $arg += " -TunnelName `"$TunnelName`"" }
+    if ($TrustedWifi) { $arg += " -TrustedWifi `"$TrustedWifi`"" }
+    if ($Use.WARP)    { $arg += ' -ManageWarp' }
+    if ($KeepTunnelOnTrustedWifi) { $arg += ' -KeepTunnelOnTrustedWifi' }
+    $arg
+}
+
+function Get-WatchdogArgs {
+    "-NoProfile -ExecutionPolicy Bypass -File `"$DogScript`" -TunnelName `"$TunnelName`""
+}
+
+function Remove-LegacyTasks {
+    # Задачи планировщика (прежний способ фоновой работы) — чтобы скрипты не запускались дважды
+    foreach ($t in $TaskName, $NetTaskName, $DogTaskName) {
+        if (Get-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue) {
+            Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $t -Confirm:$false
+        }
+    }
+}
+
+function Install-GuardService {
+    # Фоновая работа — службой Windows. При энергосбережении Windows 11 планировщик не запускает
+    # задачи от SYSTEM (ждут зарядки), а служба работает всегда. Возвращает $true, если служба
+    # установлена и запущена; иначе вызывающий регистрирует задачи планировщика, как раньше.
+    if (-not (Test-Path -LiteralPath $SvcSource)) {
+        Write-Warning "Нет файла $SvcSource — служба не установлена. Фоновая работа на задачах планировщика: при энергосбережении Windows они не запускаются."
+        return $false
+    }
+    try {
+        $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+        if ($svc -and $svc.Status -ne 'Stopped') {
+            # Остановка службы завершает и сторожа — он запустится заново уже новой версией
+            Stop-Service -Name $SvcName -Force
+            $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
+        }
+        New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null
+
+        # Сборка встроенным в Windows компилятором .NET Framework 4 — ставить ничего не нужно
+        $tmp = Join-Path $SvcDir 'WgLeakGuardService.new.exe'
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+        $src = Get-Content -LiteralPath $SvcSource -Raw -Encoding UTF8
+        Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess', 'System.Core' `
+            -OutputAssembly $tmp -OutputType ConsoleApplication
+        Move-Item -LiteralPath $tmp -Destination $SvcExe -Force
+
+        $lines = @(
+            '# Пишет скрипт включения WG-LeakGuard. Строки: имя=аргументы powershell.exe'
+            "endpoint=$(Get-HostsArgs)"
+            "network=$(Get-NetworkArgs)"
+        )
+        if ($TunnelName) { $lines += "watchdog=$(Get-WatchdogArgs)" }
+        Set-Content -LiteralPath $SvcConf -Value $lines -Encoding UTF8
+
+        $bin = "`"$SvcExe`""
+        if (-not $svc) {
+            New-Service -Name $SvcName -BinaryPathName $bin -DisplayName 'WG-LeakGuard' -StartupType Automatic `
+                -Description 'Защита от утечки IP мимо WireGuard: сторож туннеля, реакция на смену сети, адреса VPN-сервера. Удаляется ярлыком отключения.' | Out-Null
+        }
+        else {
+            # Путь к exe всегда один и тот же — достаточно вернуть автозапуск
+            Set-Service -Name $SvcName -StartupType Automatic
+        }
+        # Упала — Windows поднимет её через минуту
+        $o = Invoke-Native 'sc.exe' @('failure', $SvcName, 'reset=', '86400', 'actions=', 'restart/60000/restart/60000/restart/60000')
+        if ($LASTEXITCODE) { Write-Warning "Не удалось настроить перезапуск службы при сбое: $o" }
+
+        Remove-LegacyTasks
+        Start-Service -Name $SvcName
+        Write-Host 'Служба WG-LeakGuard запущена: сторож туннеля, реакция на смену сети, адреса сервера (работает и при энергосбережении).' -ForegroundColor Green
+        return $true
+    }
+    catch {
+        Write-Warning "Не удалось установить службу WG-LeakGuard: $($_.Exception.Message)"
+        # Есть служба прежней версии — запускаем её, чтобы фоновая работа не останавливалась
+        if ((Get-Service -Name $SvcName -ErrorAction SilentlyContinue) -and (Test-Path -LiteralPath $SvcExe)) {
+            try {
+                Remove-LegacyTasks
+                Start-Service -Name $SvcName -ErrorAction Stop
+                Write-Warning 'Работает прежняя версия службы WG-LeakGuard.'
+                return $true
+            }
+            catch { }
+        }
+        # Иначе — задачи планировщика. Службу выключаем, чтобы после перезагрузки не работали оба
+        if (Get-Service -Name $SvcName -ErrorAction SilentlyContinue) {
+            Stop-Service -Name $SvcName -Force -ErrorAction SilentlyContinue
+            Set-Service -Name $SvcName -StartupType Disabled -ErrorAction SilentlyContinue
+        }
+        Write-Warning 'Фоновая работа на задачах планировщика (при энергосбережении Windows они не запускаются).'
+        return $false
+    }
+}
+
 function Register-HostsTask {
-    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$HostsUpdater`" -ConfigPath `"$ConfigPath`""
+    $arg = Get-HostsArgs
     $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
     $triggers = @(
         (New-ScheduledTaskTrigger -AtStartup),
@@ -604,11 +712,7 @@ function Register-HostsTask {
 
 function Register-NetworkTask {
     # Запуск при подключении к любой сети и при запуске/остановке туннеля
-    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$NetScript`" -ConfigPath `"$ConfigPath`""
-    if ($TunnelName)  { $arg += " -TunnelName `"$TunnelName`"" }
-    if ($TrustedWifi) { $arg += " -TrustedWifi `"$TrustedWifi`"" }
-    if ($Use.WARP)    { $arg += ' -ManageWarp' }
-    if ($KeepTunnelOnTrustedWifi) { $arg += ' -KeepTunnelOnTrustedWifi' }
+    $arg = Get-NetworkArgs
     $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
 
     $cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
@@ -633,7 +737,7 @@ function Register-NetworkTask {
 function Register-WatchdogTask {
     # Работает постоянно с загрузки системы; перезапускаем, чтобы подхватить новую версию скрипта
     Stop-ScheduledTask -TaskName $DogTaskName -ErrorAction SilentlyContinue
-    $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$DogScript`" -TunnelName `"$TunnelName`""
+    $arg = Get-WatchdogArgs
     $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
     $trigger  = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
@@ -720,12 +824,14 @@ Test-LanNameResolution
 Set-DnsResolutionPolicy
 Set-BrowserDnsPolicy
 
-# 3. Задача обновления hosts
+# 3. Фоновая работа: адреса сервера, реакция на смену сети, сторож туннеля
 if ($ConfigPath) {
-    Write-Step 'Автообновление адресов'
-    Register-HostsTask
-    Register-NetworkTask
-    if ($TunnelName) { Register-WatchdogTask }
+    Write-Step 'Фоновая работа'
+    if (-not (Install-GuardService)) {
+        Register-HostsTask
+        Register-NetworkTask
+        if ($TunnelName) { Register-WatchdogTask }
+    }
 }
 
 # 3a. Адреса сервера точно должны быть в hosts
