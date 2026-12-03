@@ -7,8 +7,10 @@
        правила WG-LeakGuard удаляются (в том числе правило для WSL);
     3. DNS Windows (DisableSmartNameResolution) и политики DNS браузеров — исходные значения;
     4. следы прежних версий: правило NRPT, тип запуска службы Cloudflare WARP;
-    5. удаляет запись об адресах VPN-сервера из hosts.
-  Туннель не опускает. Приоритеты (метрики) подключений не возвращаются — это безвредно.
+    5. удаляет запись об адресах VPN-сервера из hosts;
+    6. удаляет метку «туннель опущен в доверенной сети» (trusted-tunnel.json).
+  Туннель не опускает и не поднимает: если защита опустила его в доверенной Wi-Fi,
+  поднимите его в клиенте WireGuard (Activate), когда понадобится. Приоритеты (метрики) подключений не возвращаются — это безвредно.
   Каждый шаг выполняется независимо: если один не удался, остальные всё равно
   выполняются, а в конце выводится список проблем. Запускать повторно безопасно.
 #>
@@ -80,6 +82,21 @@ Invoke-Step 'Фоновые задачи' {
             Stop-ScheduledTask -TaskName $t -ErrorAction SilentlyContinue
             Unregister-ScheduledTask -TaskName $t -Confirm:$false
             Write-Host "Задача '$t' удалена." -ForegroundColor Green
+        }
+    }
+}
+
+# --- 1a. Метка «туннель опущен в доверенной сети» ------------------------------
+Invoke-Step 'Туннель в доверенной сети' {
+    $f = Join-Path $StateDir 'trusted-tunnel.json'
+    if (Test-Path -LiteralPath $f) {
+        $t = $null
+        try { $t = Get-Content -LiteralPath $f -Raw | ConvertFrom-Json } catch { }
+        Remove-Item -LiteralPath $f -Force
+        if ($t -and $t.WasUp -and $t.Tunnel -and
+            (Get-Service -Name "WireGuardTunnel`$$($t.Tunnel)" -ErrorAction SilentlyContinue).Status -ne 'Running') {
+            # Сами не поднимаем: в доверенной сети туннель может не работать
+            Write-Host "Туннель $($t.Tunnel) был опущен защитой в доверенной Wi-Fi. Когда понадобится — поднимите его в клиенте WireGuard (Activate)." -ForegroundColor Yellow
         }
     }
 }

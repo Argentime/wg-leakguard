@@ -10,13 +10,19 @@
        туннель теряет пакеты, сайты открываются по 5-10 секунд или с ошибкой,
        а перезапуск возвращает нормальную скорость.
   Не перезапускает:
-    - если не отвечает шлюз Wi-Fi или нет подключения: проблема в самой сети;
-    - первые NetSettleSec секунд после перебоя Wi-Fi: туннель обычно восстанавливается сам;
+    - если нет подключения к сети;
+    - пока не отвечает шлюз Wi-Fi (обычно это перебой самой сети), но не дольше
+      GwSilentMaxSec секунд — потом туннель всё равно перезапускается;
+    - первые NetSettleSec секунд после перебоя Wi-Fi: даём сети подняться;
     - первые StartupGraceSec секунд после запуска сторожа и WakeGraceSec после сна.
+  Если туннель снова зависает меньше чем через StableResetSec секунд после перезапуска,
+  следующий перезапуск откладывается: 15, 30, 60, 120 с. Если после перезапуска туннель
+  проработал StableResetSec секунд без зависаний — следующее зависание лечится сразу.
   Если перезапуск не удался (служба не запустилась), сторож продолжает поднимать туннель:
   через 5, 15, 30, 60 с и дальше раз в минуту; с третьей попытки — переустанавливает
   службу туннеля из конфигурации клиента WireGuard (как кнопка Activate в клиенте).
-  Если туннель опущен вручную — ничего не делает.
+  Если туннель опущен вручную или опущен задачей смены сети в доверенной Wi-Fi
+  (метка trusted-tunnel.json) — ничего не делает.
   Журнал: C:\ProgramData\WG-LeakGuard\watchdog.log
 #>
 [CmdletBinding()]
@@ -32,8 +38,9 @@ param(
     [int]$DnsFailChecks    = 3,
     [int]$StartupGraceSec  = 45,
     [int]$WakeGraceSec     = 60,
-    [int]$NetSettleSec     = 15,
-    [int]$StableResetSec   = 300
+    [int]$NetSettleSec     = 5,
+    [int]$GwSilentMaxSec   = 30,
+    [int]$StableResetSec   = 60
 )
 
 $ErrorActionPreference = 'Continue'
@@ -44,8 +51,10 @@ $WgExe     = Join-Path $env:ProgramFiles 'WireGuard\wg.exe'
 $WgGui     = Join-Path $env:ProgramFiles 'WireGuard\wireguard.exe'
 $DpapiConf = Join-Path $env:ProgramFiles "WireGuard\Data\Configurations\$TunnelName.conf.dpapi"
 $SvcName   = "WireGuardTunnel`$$TunnelName"
+$TrustedTunnelFile = Join-Path $StateDir 'trusted-tunnel.json'   # туннель опущен в доверенной сети
 $AliveRxBytes  = 2048              # столько принятых байт за интервал = трафик точно идёт
 $GraceBaseSec  = 15                # после перезапуска даём туннелю подняться
+$GraceMaxSec   = 120               # самая длинная пауза между перезапусками
 $RecoverDelays = @(5, 15, 30, 60)  # паузы между попытками поднять туннель после сбоя перезапуска
 $SvcTimeoutSec = 20                # сколько ждать остановки / запуска службы
 
@@ -236,7 +245,7 @@ $dnsServerAt      = [datetime]::MinValue
 $prevRx           = $null
 $graceUntil       = (Get-Date).AddSeconds($StartupGraceSec)   # туннель мог ещё не успеть подняться
 $restartsInRow    = 0
-$healthySince     = $null
+$lastTroubleAt    = [datetime]::MinValue   # когда в последний раз было зависание или потеря пакетов
 $problemSince     = $null
 $problemRestarts  = 0
 $localIssueLogged = $false
@@ -244,6 +253,7 @@ $settleLogged     = $false
 $gw               = $null
 $gwEverOk         = $false   # отвечал ли этот шлюз на ping хоть раз (некоторые роутеры не отвечают)
 $gwCheckedAt      = [datetime]::MinValue
+$gwSilentSince    = $null    # с какого момента молчит шлюз, который раньше отвечал
 $lastNetIssue     = [datetime]::MinValue
 $recover          = $null    # не $null — перезапуск не удался, и мы поднимаем туннель повторно
 $expectedNext     = Get-Date
@@ -282,6 +292,11 @@ while ($true) {
             $recover = $null
             $graceUntil = $t.AddSeconds($GraceBaseSec)
             $fails = 0; $dnsFails = 0; $prevRx = $null; $dnsServerAt = [datetime]::MinValue
+        }
+        elseif (-not $svc -and (Test-Path -LiteralPath $TrustedTunnelFile)) {
+            # Туннель опустила задача смены сети: компьютер в доверенной сети
+            Write-Log 'Туннель опущен в доверенной сети — не пытаюсь его поднять.'
+            $recover = $null
         }
         elseif (-not $svc -and -not $recover.Removed) {
             # Службу удалили не мы — значит, туннель выключили в клиенте WireGuard
@@ -339,6 +354,14 @@ while ($true) {
         # Перебой сети: пропал маршрут через Wi-Fi или замолчал шлюз, который обычно отвечает
         $netIssue = (-not $gw) -or ($gwEverOk -and -not $gwOk)
         if ($netIssue) { $lastNetIssue = $t }
+        # Шлюз молчит долго, а маршрут через Wi-Fi есть: бывает, что роутер или телефон
+        # (точка доступа) перестаёт отвечать на ping, а интернет работает. Тогда не ждём
+        # бесконечно, а после GwSilentMaxSec всё равно лечим туннель.
+        if ($gw -and $gwEverOk -and -not $gwOk) {
+            if (-not $gwSilentSince) { $gwSilentSince = $t }
+        }
+        else { $gwSilentSince = $null }
+        $gwLongSilent = [bool]($gwSilentSince -and ($t - $gwSilentSince).TotalSeconds -ge $GwSilentMaxSec)
 
         $alive = $pingOk -or ($null -ne $rxDelta -and $rxDelta -ge $AliveRxBytes)
         if ($alive) { $fails = 0 } else { $fails++ }
@@ -354,20 +377,14 @@ while ($true) {
 
         $healthy = $alive -and $dnsFails -eq 0
         if ($healthy) {
-            if (-not $healthySince) { $healthySince = $t }
             if ($problemSince) {
                 if ($problemRestarts -gt 0) {
                     Write-Log ('Туннель снова работает нормально. Проблема длилась ~{0} с.' -f [int]($t - $problemSince).TotalSeconds)
                 }
                 $problemSince = $null; $problemRestarts = 0; $localIssueLogged = $false; $settleLogged = $false
             }
-            # Паузы между перезапусками сбрасываются только после долгой стабильной работы:
-            # иначе туннель, который умирает через 10-20 с после каждого перезапуска,
-            # перезапускался бы каждые ~30 с без конца.
-            if ($restartsInRow -gt 0 -and ($t - $healthySince).TotalSeconds -ge $StableResetSec) { $restartsInRow = 0 }
         }
         else {
-            $healthySince = $null
             if (-not $problemSince) { $problemSince = $t }
         }
 
@@ -380,39 +397,54 @@ while ($true) {
             $reason = "туннель теряет пакеты: $dnsFails DNS-запросов подряд без ответа за $([math]::Round($DnsTimeoutMs / 1000, 1)) с"
         }
 
+        # Паузы между перезапусками растут, только если перезапуск не помог: туннель снова
+        # завис меньше чем через StableResetSec. Одиночные потерянные проверки не в счёт.
+        # (Раньше требовалось 300 с без единой потерянной проверки — на практике счётчик не
+        # сбрасывался часами, и каждое новое зависание лечилось только через ~5 минут.)
+        if ($reason) { $lastTroubleAt = $t }
+        elseif ($restartsInRow -gt 0 -and ($t - $lastTroubleAt).TotalSeconds -ge $StableResetSec) { $restartsInRow = 0 }
+
         if ($reason -and $t -ge $graceUntil) {
             $netIssueAgo = ($t - $lastNetIssue).TotalSeconds
-            if ($netIssue) {
+            if ($netIssue -and -not $gwLongSilent) {
                 if (-not $localIssueLogged) {
-                    Write-Log "Проблема ($reason), но не отвечает и шлюз Wi-Fi — дело в самой сети, перезапуск туннеля не поможет."
+                    if (-not $gw) {
+                        Write-Log "Проблема ($reason), но нет подключения к сети — перезапуск туннеля не поможет, жду сеть."
+                    }
+                    else {
+                        Write-Log ('Проблема ({0}), но не отвечает и шлюз Wi-Fi — похоже, дело в самой сети. Если шлюз будет молчать дольше {1} с, всё равно перезапущу туннель.' -f $reason, $GwSilentMaxSec)
+                    }
                     $localIssueLogged = $true
                 }
                 $fails = 0; $dnsFails = 0
             }
-            elseif ($netIssueAgo -lt $NetSettleSec) {
-                # Wi-Fi только что переподключался: туннелю нужно несколько секунд, чтобы
-                # восстановиться самому. Если не восстановится — перезапуск через NetSettleSec.
+            elseif ($netIssueAgo -lt $NetSettleSec -and -not $gwLongSilent) {
+                # Wi-Fi только что переподключился: даём сети несколько секунд подняться.
+                # (Было 15 с, но 01-02.12 туннель за это время сам не восстановился ни разу
+                # из 29 случаев — ожидание только удлиняло перерыв.)
                 if (-not $settleLogged) {
-                    Write-Log ('Проблема ({0}) сразу после перебоя Wi-Fi ({1} с назад) — жду до {2} с, туннель обычно восстанавливается сам.' -f $reason, [int]$netIssueAgo, $NetSettleSec)
+                    Write-Log ('Проблема ({0}) сразу после перебоя Wi-Fi ({1} с назад) — жду до {2} с, пока сеть поднимется.' -f $reason, [int]$netIssueAgo, $NetSettleSec)
                     $settleLogged = $true
                 }
             }
             else {
                 $ep = if ($peer -and $peer.Endpoint) { $peer.Endpoint } else { '?' }
-                $gwText = if (-not $gwEverOk) { 'не отвечает на ping (как обычно)' } else { 'отвечает' }
+                $gwText = if ($gwLongSilent) { 'не отвечает уже {0} с' -f [int]($t - $gwSilentSince).TotalSeconds }
+                          elseif (-not $gwEverOk) { 'не отвечает на ping (как обычно)' }
+                          else { 'отвечает' }
                 $netText = if ($lastNetIssue -eq [datetime]::MinValue) { 'не было' } else { '{0} с назад' -f [int]$netIssueAgo }
                 Write-Log "Перезапускаю туннель: $reason. Сервер $ep, шлюз Wi-Fi $gwText, перебой Wi-Fi: $netText."
                 $err = Restart-Tunnel
                 $restartsInRow++; $hourRestarts++; $problemRestarts++
+                # Если перезапуск не помогает, перезапускаем всё реже: 15, 30, 60, 120 с
+                $grace = [int][math]::Min($GraceBaseSec * [math]::Pow(2, $restartsInRow - 1), $GraceMaxSec)
                 if ($err) {
                     Write-Log "Не удалось перезапустить туннель: $err. Буду поднимать его снова: через 5, 15, 30, 60 с и дальше раз в минуту."
                     $recover = @{ Since = Get-Date; Attempt = 0; NextAt = (Get-Date).AddSeconds($RecoverDelays[0]); Removed = $false }
                 }
                 else {
-                    Write-Log 'Туннель перезапущен.'
+                    Write-Log "Туннель перезапущен (следующий перезапуск — не раньше чем через $grace с)."
                 }
-                # Если проблема не уходит, перезапускаем всё реже: 15 с, 30 с, ... до 5 минут
-                $grace = [math]::Min($GraceBaseSec * [math]::Pow(2, $restartsInRow - 1), 300)
                 $graceUntil = (Get-Date).AddSeconds($grace)
                 $fails = 0; $dnsFails = 0; $prevRx = $null; $dnsServerAt = [datetime]::MinValue
                 $settleLogged = $false

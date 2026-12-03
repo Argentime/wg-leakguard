@@ -23,6 +23,8 @@
 | Служба туннеля переустановлена (`/uninstalltunnelservice` + `/installtunnelservice` из конфигурации клиента) после сбоя перезапуска | Watchdog | конфигурация в клиенте WireGuard | Не требуется (то же, что Activate в клиенте) |
 | `hosts.lock` (пустой файл-очередь для записи hosts), `state.json.tmp` (мгновение при записи) | Update-hosts, Enable | — | Остаются в каталоге состояния, безвредны |
 | `warp-cli disconnect` при поднятом туннеле | OnNetwork, Enable | — | Пользователь включает WARP вручную |
+| Служба туннеля удаляется (`/uninstalltunnelservice`, как Deactivate) при входе в доверенную Wi-Fi | OnNetwork | `trusted-tunnel.json` (`WasUp`, адреса доверенной сети) | OnNetwork ставит службу обратно (`Start-Service` / `/installtunnelservice` из конфигурации клиента) при уходе из доверенной сети, если туннель был поднят до входа. Disable удаляет метку и **не поднимает** туннель (в доверенной сети он может не работать) — подсказывает нажать Activate |
+| `trusted-tunnel.json` (+ `.tmp` на мгновение записи) | OnNetwork | — | Удаляется OnNetwork при уходе из доверенной сети, Enable перед подъёмом туннеля, Disable |
 
 ## Наследие старых версий (только удаляется/восстанавливается)
 
