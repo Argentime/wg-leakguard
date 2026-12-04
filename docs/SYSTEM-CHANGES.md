@@ -15,7 +15,8 @@
 | `endpoint-cache.json` (последние IP сервера) | Update-hosts | — | **Не удаляется намеренно** (старт без сети) |
 | `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DisableSmartNameResolution = 1` | Enable | `dns-policy.json` | Disable (значение или удаление; пустой ключ удаляется) |
 | `HKLM\SOFTWARE\Policies\{Google\Chrome, Microsoft\Edge, BraveSoftware\Brave}\BuiltInDnsClientEnabled = 0` (только установленные, по App Paths) | Enable | `browser-policy.json` | Disable |
-| Задачи `WG-LeakGuard endpoint`, `network`, `watchdog` | Enable | — | Disable (stop + unregister) |
+| Задачи `WG-LeakGuard endpoint`, `network`, `watchdog` — от имени вошедшего пользователя с наивысшими правами (запуск через `conhost.exe --headless`); от SYSTEM — если ярлык запущен под другой учётной записью или с `-TasksAsSystem` | Enable | — | Disable (stop + unregister, завершение оставшегося процесса сторожа) |
+| Служба `WgLeakGuard` и каталог `C:\Program Files\WG-LeakGuard` — только если остались от экспериментальной версии | — | — | Enable и Disable удаляют |
 | Метрика интерфейса туннеля = 1, прочих (<10) = 10 | OnNetwork | — | **Не откатывается** (безвредно, программы восстанавливают сами) |
 | DNS-серверы адаптера туннеля переприменяются теми же значениями | OnNetwork | — | Не требуется |
 | Профили брандмауэра `LogBlocked`, `LogMaxSizeKilobytes` | tools/Watch-WgTunnel (на время работы) | в памяти | Сам монитор в `finally` |

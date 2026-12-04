@@ -7,7 +7,9 @@
        и исключений для установленных программ (Tailscale, Radmin VPN, VMware,
        VirtualBox, WSL, Cloudflare WARP) — они находятся и включаются автоматически;
     3. настраивает DNS Windows и браузеров, регистрирует фоновые задачи
-       (обновление адресов сервера, реакция на смену сети, сторож туннеля);
+       (обновление адресов сервера, реакция на смену сети, сторож туннеля). Задачи
+       работают от имени вошедшего пользователя с правами администратора — такие задачи
+       Windows запускает и при энергосбережении (см. -TasksAsSystem);
     4. поднимает туннель (если указан -TunnelName) и применяет сетевые настройки
        (доверенная Wi-Fi сеть, WARP, DNS туннеля). В доверенной Wi-Fi туннель затем
        опускается (см. -KeepTunnelOnTrustedWifi) и сам поднимается при уходе из неё.
@@ -61,6 +63,11 @@ param(
     # поднять вручную можно кнопкой Activate в клиенте WireGuard)
     [switch]$KeepTunnelOnTrustedWifi,
 
+    # Фоновые задачи — от имени системы (SYSTEM), как в прежних версиях: работают и до входа
+    # пользователя, но при энергосбережении Windows (низкий заряд) не запускаются, пока не
+    # подключена зарядка. По умолчанию задачи работают от имени вошедшего пользователя.
+    [switch]$TasksAsSystem,
+
     # Нестандартные пути установки (обычно не нужны)
     [string]$TailscaleExe  = (Join-Path $env:ProgramFiles 'Tailscale\tailscaled.exe'),
     [string]$RadminDir     = (Join-Path ${env:ProgramFiles(x86)} 'Radmin VPN'),
@@ -87,6 +94,8 @@ $HostsUpdater = Join-Path $PSScriptRoot 'Update-WgEndpointHosts.ps1'
 $NetScript    = Join-Path $PSScriptRoot 'WgLeakGuard-OnNetwork.ps1'
 $DogScript    = Join-Path $PSScriptRoot 'WgLeakGuard-Watchdog.ps1'
 $TrustedTunnelFile = Join-Path $StateDir 'trusted-tunnel.json'   # туннель опущен в доверенной сети
+$ConHost      = Join-Path $env:SystemRoot 'System32\conhost.exe'   # запуск задач пользователя без окна
+$SessionUser  = $null   # от чьего имени работают фоновые задачи; $null — от SYSTEM (см. Get-SessionUser)
 
 $WslCreatorId = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'   # идентификатор WSL в брандмауэре Hyper-V
 
@@ -588,18 +597,79 @@ function Test-LanNameResolution {
     }
 }
 
+function Get-SessionUser {
+    # Windows при энергосбережении (низкий заряд батареи) откладывает запуск всех задач
+    # планировщика, кроме задач «только при вошедшем пользователе». Поэтому фоновые задачи
+    # работают от имени того, кто вошёл в систему, с правами администратора.
+    # Возвращает имя пользователя, если ярлык запущен от его же имени (обычное «Да» в окне
+    # контроля учётных записей). Если права повышены паролем другой учётной записи, её задачи
+    # в сеансе пользователя работать не будут — тогда $null, и задачи остаются за SYSTEM.
+    if ($TasksAsSystem) { return $null }
+    try {
+        $me      = [Security.Principal.WindowsIdentity]::GetCurrent()
+        $session = [Diagnostics.Process]::GetCurrentProcess().SessionId
+        foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='explorer.exe' AND SessionId=$session")) {
+            $o = Invoke-CimMethod -InputObject $p -MethodName GetOwnerSid
+            if ($o.Sid -eq $me.User.Value) { return $me.Name }
+        }
+    }
+    catch { }
+    return $null
+}
+
+function New-StartTrigger {
+    # Когда запускать задачу «с самого начала»: при входе пользователя или при загрузке системы
+    if ($SessionUser) { return (New-ScheduledTaskTrigger -AtLogOn -User $SessionUser) }
+    return (New-ScheduledTaskTrigger -AtStartup)
+}
+
+function Register-GuardTask([string]$Name, [string]$Arguments, $Triggers, $Settings) {
+    if ($SessionUser) {
+        # Задача пользователя идёт в его сеансе: обычный powershell.exe показал бы окно консоли.
+        # conhost.exe --headless (входит в Windows) запускает его без окна.
+        $action    = New-ScheduledTaskAction -Execute $ConHost -Argument ('--headless powershell.exe ' + $Arguments)
+        $principal = New-ScheduledTaskPrincipal -UserId $SessionUser -LogonType Interactive -RunLevel Highest
+        Register-ScheduledTask -TaskName $Name -Action $action -Trigger $Triggers -Settings $Settings `
+            -Principal $principal -Force | Out-Null
+    }
+    else {
+        $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $Arguments
+        Register-ScheduledTask -TaskName $Name -Action $action -Trigger $Triggers -Settings $Settings `
+            -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
+    }
+}
+
+function Stop-WatchdogProcess {
+    # Остановка задачи пользователя завершает conhost.exe, а сам powershell.exe со сторожем
+    # может остаться (проверено). Два сторожа перезапускали бы туннель наперегонки.
+    $rx = [regex]::Escape((Split-Path -Leaf $DogScript))
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $rx } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+function Remove-GuardService {
+    # Экспериментальная версия запускала фоновые скрипты службой WgLeakGuard. Если она осталась —
+    # убираем: иначе скрипты работали бы дважды (и от службы, и от задач).
+    $name = 'WgLeakGuard'
+    if (-not (Get-Service -Name $name -ErrorAction SilentlyContinue)) { return }
+    Stop-Service -Name $name -Force -ErrorAction SilentlyContinue
+    [void](Invoke-Native 'sc.exe' @('delete', $name))
+    $dir = Join-Path $env:ProgramFiles 'WG-LeakGuard'
+    if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+    Write-Host 'Служба WgLeakGuard (экспериментальная версия) удалена: фоновые скрипты запускают задачи.' -ForegroundColor Green
+}
+
 function Register-HostsTask {
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$HostsUpdater`" -ConfigPath `"$ConfigPath`""
-    $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
     $triggers = @(
-        (New-ScheduledTaskTrigger -AtStartup),
+        (New-StartTrigger),
         (New-ScheduledTaskTrigger -Once -At (Get-Date) -RepetitionInterval (New-TimeSpan -Minutes 15))
     )
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Minutes 2)
-    Register-ScheduledTask -TaskName $TaskName -Action $action -Trigger $triggers -Settings $settings `
-        -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
-    Write-Host "Задача '$TaskName' активна (при загрузке и каждые 15 минут)." -ForegroundColor Green
+    Register-GuardTask $TaskName $arg $triggers $settings
+    Write-Host "Задача '$TaskName' активна (при $StartWhen и каждые 15 минут)." -ForegroundColor Green
 }
 
 function Register-NetworkTask {
@@ -609,7 +679,6 @@ function Register-NetworkTask {
     if ($TrustedWifi) { $arg += " -TrustedWifi `"$TrustedWifi`"" }
     if ($Use.WARP)    { $arg += ' -ManageWarp' }
     if ($KeepTunnelOnTrustedWifi) { $arg += ' -KeepTunnelOnTrustedWifi' }
-    $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
 
     $cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
     $tNet = New-CimInstance -CimClass $cls -ClientOnly
@@ -625,22 +694,19 @@ function Register-NetworkTask {
 
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -MultipleInstances Queue -ExecutionTimeLimit (New-TimeSpan -Minutes 3)
-    Register-ScheduledTask -TaskName $NetTaskName -Action $action -Trigger $triggers -Settings $settings `
-        -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
+    Register-GuardTask $NetTaskName $arg $triggers $settings
     Write-Host "Задача '$NetTaskName' активна (при подключении к сети, отключении от неё и запуске туннеля)." -ForegroundColor Green
 }
 
 function Register-WatchdogTask {
-    # Работает постоянно с загрузки системы; перезапускаем, чтобы подхватить новую версию скрипта
+    # Работает постоянно; перезапускаем, чтобы подхватить новую версию скрипта
     Stop-ScheduledTask -TaskName $DogTaskName -ErrorAction SilentlyContinue
+    Stop-WatchdogProcess
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$DogScript`" -TunnelName `"$TunnelName`""
-    $action   = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arg
-    $trigger  = New-ScheduledTaskTrigger -AtStartup
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)
-    Register-ScheduledTask -TaskName $DogTaskName -Action $action -Trigger $trigger -Settings $settings `
-        -User 'NT AUTHORITY\SYSTEM' -RunLevel Highest -Force | Out-Null
+    Register-GuardTask $DogTaskName $arg (New-StartTrigger) $settings
     Start-ScheduledTask -TaskName $DogTaskName
     Write-Host "Сторож туннеля '$DogTaskName' запущен: при зависании туннель переподключится сам." -ForegroundColor Green
 }
@@ -723,6 +789,21 @@ Set-BrowserDnsPolicy
 # 3. Задача обновления hosts
 if ($ConfigPath) {
     Write-Step 'Автообновление адресов'
+    Remove-GuardService
+    $SessionUser = Get-SessionUser
+    if ($SessionUser) {
+        $StartWhen = 'входе в систему'
+        Write-Host "Фоновые задачи работают от имени $SessionUser (пока этот пользователь в системе) — так Windows запускает их и при энергосбережении." -ForegroundColor Green
+    }
+    else {
+        $StartWhen = 'загрузке'
+        if ($TasksAsSystem) {
+            Write-Host 'Фоновые задачи работают от имени системы (-TasksAsSystem). При энергосбережении Windows (низкий заряд батареи) они не запускаются, пока не подключена зарядка.' -ForegroundColor Yellow
+        }
+        else {
+            Write-Warning 'Ярлык запущен не от имени пользователя, вошедшего в систему, — фоновые задачи будут работать от имени системы. При энергосбережении Windows (низкий заряд батареи) они не запускаются, пока не подключена зарядка.'
+        }
+    }
     Register-HostsTask
     Register-NetworkTask
     if ($TunnelName) { Register-WatchdogTask }

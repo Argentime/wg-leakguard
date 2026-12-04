@@ -84,6 +84,21 @@ Invoke-Step 'Фоновые задачи' {
             Write-Host "Задача '$t' удалена." -ForegroundColor Green
         }
     }
+    # Остановка задачи пользователя завершает conhost.exe, а powershell.exe со сторожем может остаться
+    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match 'WgLeakGuard-Watchdog\.ps1' } |
+        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+}
+
+# --- 1б. Служба экспериментальной версии (запускала те же скрипты вместо задач) --
+Invoke-Step 'Служба WgLeakGuard' {
+    if (Get-Service -Name 'WgLeakGuard' -ErrorAction SilentlyContinue) {
+        Stop-Service -Name 'WgLeakGuard' -Force -ErrorAction SilentlyContinue
+        & sc.exe delete WgLeakGuard | Out-Null
+        $dir = Join-Path $env:ProgramFiles 'WG-LeakGuard'
+        if (Test-Path -LiteralPath $dir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
+        Write-Host 'Служба WgLeakGuard удалена.' -ForegroundColor Green
+    }
 }
 
 # --- 1a. Метка «туннель опущен в доверенной сети» ------------------------------
