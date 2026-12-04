@@ -15,8 +15,8 @@
 | `endpoint-cache.json` (последние IP сервера) | Update-hosts | — | **Не удаляется намеренно** (старт без сети) |
 | `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DisableSmartNameResolution = 1` | Enable | `dns-policy.json` | Disable (значение или удаление; пустой ключ удаляется) |
 | `HKLM\SOFTWARE\Policies\{Google\Chrome, Microsoft\Edge, BraveSoftware\Brave}\BuiltInDnsClientEnabled = 0` (только установленные, по App Paths) | Enable | `browser-policy.json` | Disable |
-| Служба `WgLeakGuard` (автозапуск, LocalSystem, перезапуск при сбое через 60 с) | Enable (при каждом запуске пересобирает и перезапускает) | — | Disable (stop + `sc.exe delete`) |
-| Каталог `C:\Program Files\WG-LeakGuard\` (`WgLeakGuardService.exe`, `service.conf`) | Enable | — | Disable удаляет каталог |
+| Служба `WgLeakGuard` (автозапуск, LocalSystem, перезапуск при сбое и ошибке через 60 с) | Enable (при каждом запуске перезапускает; exe пересобирает, если изменился исходник) | — | Disable (stop + `sc.exe delete`) |
+| Каталог `C:\Program Files\WG-LeakGuard\` (`WgLeakGuardService.exe`, `WgLeakGuard-Service.cs` — копия исходника для сравнения, `service.conf`) | Enable | — | Disable удаляет каталог |
 | Задачи `WG-LeakGuard endpoint`, `network`, `watchdog` — только если службу установить не удалось (и у прежних версий) | Enable | — | Enable удаляет при установке службы; Disable (stop + unregister) |
 | Метрика интерфейса туннеля = 1, прочих (<10) = 10 | OnNetwork | — | **Не откатывается** (безвредно, программы восстанавливают сами) |
 | DNS-серверы адаптера туннеля переприменяются теми же значениями | OnNetwork | — | Не требуется |

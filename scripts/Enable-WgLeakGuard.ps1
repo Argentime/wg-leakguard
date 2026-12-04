@@ -92,6 +92,7 @@ $TrustedTunnelFile = Join-Path $StateDir 'trusted-tunnel.json'   # туннел�
 $SvcName      = 'WgLeakGuard'
 $SvcDir       = Join-Path $env:ProgramFiles 'WG-LeakGuard'   # писать туда может только администратор
 $SvcExe       = Join-Path $SvcDir 'WgLeakGuardService.exe'
+$SvcCode      = Join-Path $SvcDir 'WgLeakGuard-Service.cs'      # исходник, из которого собран exe
 $SvcConf      = Join-Path $SvcDir 'service.conf'
 $SvcSource    = Join-Path $PSScriptRoot 'WgLeakGuard-Service.cs'
 
@@ -631,7 +632,22 @@ function Install-GuardService {
         Write-Warning "Нет файла $SvcSource — служба не установлена. Фоновая работа на задачах планировщика: при энергосбережении Windows они не запускаются."
         return $false
     }
+    $tmp = Join-Path $env:TEMP "WgLeakGuardService-$PID.exe"
     try {
+        # exe пересобирается, только если исходник изменился. Smart App Control (Windows 11)
+        # проверяет каждый новый неподписанный exe в облаке Microsoft и, пока ответа нет, может
+        # заблокировать запуск; проверенный файл дальше запускается. Новая сборка = новый файл.
+        $src = Get-Content -LiteralPath $SvcSource -Raw -Encoding UTF8
+        $rebuild = -not ((Test-Path -LiteralPath $SvcExe) -and (Test-Path -LiteralPath $SvcCode) -and
+            ((Get-Content -LiteralPath $SvcCode -Raw -Encoding UTF8) -ceq $src))
+        if ($rebuild) {
+            # Сборка встроенным компилятором .NET Framework 4 (ставить ничего не нужно) —
+            # до остановки работающей службы: ошибка компиляции её не затронет
+            if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
+            Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess', 'System.Core' `
+                -OutputAssembly $tmp -OutputType ConsoleApplication
+        }
+
         $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
         if ($svc -and $svc.Status -ne 'Stopped') {
             # Остановка службы завершает и сторожа — он запустится заново уже новой версией
@@ -639,14 +655,14 @@ function Install-GuardService {
             $svc.WaitForStatus('Stopped', [TimeSpan]::FromSeconds(30))
         }
         New-Item -ItemType Directory -Path $SvcDir -Force | Out-Null
-
-        # Сборка встроенным в Windows компилятором .NET Framework 4 — ставить ничего не нужно
-        $tmp = Join-Path $SvcDir 'WgLeakGuardService.new.exe'
-        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force }
-        $src = Get-Content -LiteralPath $SvcSource -Raw -Encoding UTF8
-        Add-Type -TypeDefinition $src -ReferencedAssemblies 'System.ServiceProcess', 'System.Core' `
-            -OutputAssembly $tmp -OutputType ConsoleApplication
-        Move-Item -LiteralPath $tmp -Destination $SvcExe -Force
+        if ($rebuild) {
+            # Копия, а не перенос: файл получает права каталога Program Files
+            Copy-Item -LiteralPath $tmp -Destination $SvcExe -Force
+            Copy-Item -LiteralPath $SvcSource -Destination $SvcCode -Force
+        }
+        # Промежуточная версия запускала службу через powershell.exe (без консоли он не работает)
+        $oldHost = Join-Path $SvcDir 'service.ps1'
+        if (Test-Path -LiteralPath $oldHost) { Remove-Item -LiteralPath $oldHost -Force }
 
         $lines = @(
             '# Пишет скрипт включения WG-LeakGuard. Строки: имя=аргументы powershell.exe'
@@ -662,15 +678,23 @@ function Install-GuardService {
                 -Description 'Защита от утечки IP мимо WireGuard: сторож туннеля, реакция на смену сети, адреса VPN-сервера. Удаляется ярлыком отключения.' | Out-Null
         }
         else {
-            # Путь к exe всегда один и тот же — достаточно вернуть автозапуск
+            # Служба промежуточной версии запускала другой файл — путь меняем через WMI
+            # (в PowerShell 5.1 у Set-Service нет -BinaryPathName)
+            $cim = Get-CimInstance -ClassName Win32_Service -Filter "Name='$SvcName'"
+            if ($cim.PathName -ne $bin) {
+                $r = Invoke-CimMethod -InputObject $cim -MethodName Change -Arguments @{ PathName = $bin }
+                if ($r.ReturnValue -ne 0) { throw "не удалось сменить путь службы (код $($r.ReturnValue))" }
+            }
             Set-Service -Name $SvcName -StartupType Automatic
         }
-        # Упала — Windows поднимет её через минуту
+        # Упала или не запустилась — Windows поднимет её через минуту
         $o = Invoke-Native 'sc.exe' @('failure', $SvcName, 'reset=', '86400', 'actions=', 'restart/60000/restart/60000/restart/60000')
         if ($LASTEXITCODE) { Write-Warning "Не удалось настроить перезапуск службы при сбое: $o" }
+        $o = Invoke-Native 'sc.exe' @('failureflag', $SvcName, '1')
+        if ($LASTEXITCODE) { Write-Warning "Не удалось настроить перезапуск службы при ошибке: $o" }
 
         Remove-LegacyTasks
-        Start-Service -Name $SvcName
+        Start-GuardService
         Write-Host 'Служба WG-LeakGuard запущена: сторож туннеля, реакция на смену сети, адреса сервера (работает и при энергосбережении).' -ForegroundColor Green
         return $true
     }
@@ -693,6 +717,25 @@ function Install-GuardService {
         }
         Write-Warning 'Фоновая работа на задачах планировщика (при энергосбережении Windows они не запускаются).'
         return $false
+    }
+    finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Start-GuardService {
+    # Первый запуск нового exe Smart App Control может заблокировать, пока ждёт ответа облака
+    # (у автора 03.12: заблокирован, тот же файл через 13 с запустился) — повторяем
+    for ($i = 1; ; $i++) {
+        try {
+            Start-Service -Name $SvcName -ErrorAction Stop
+            return
+        }
+        catch {
+            if ($i -ge 4) { throw }
+            Write-Host "Служба WG-LeakGuard не запустилась ($($_.Exception.Message)). Повтор через 10 с..." -ForegroundColor Yellow
+            Start-Sleep -Seconds 10
+        }
     }
 }
 
