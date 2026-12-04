@@ -228,21 +228,29 @@ function Update-TunnelInTrusted([string[]]$TrustedAddrs) {
     # Ушли ли мы из доверенной сети? Только если есть выход в интернет с адресом, которого в
     # доверенной сети не было. Обрыв Wi-Fi (нет сети) и переподключение к той же сети (тот же
     # адрес, Windows ещё определяет сеть) уходом не считаются.
-    $other = @(Get-UplinkAddresses | Where-Object { @($st.Addresses) -notcontains $_ })
-    if (-not $other.Count) { return }
+    # Отдельный случай: доверенных сетей в настройках больше нет (ярлык запущен с -TrustedWifi "")
+    # — метка устарела, туннель возвращаем сразу, хотя адрес прежний.
+    if (@($TrustedWifi -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ }).Count) {
+        $other = @(Get-UplinkAddresses | Where-Object { @($st.Addresses) -notcontains $_ })
+        if (-not $other.Count) { return }
+        $why = "Ушли из доверенной сети ($($other -join ', '))"
+    }
+    else {
+        $why = 'Доверенные сети отключены в настройках'
+    }
 
     Remove-Item -LiteralPath $TrustedTunnelFile -Force -ErrorAction SilentlyContinue
     if (-not $st.WasUp) {
-        Write-Log "Ушли из доверенной сети ($($other -join ', ')): туннель был опущен ещё до неё — не поднимаю."
+        Write-Log "${why}: туннель был опущен ещё до неё — не поднимаю."
     }
     elseif (Test-TunnelUp) {
-        Write-Log "Ушли из доверенной сети ($($other -join ', ')): туннель уже поднят."
+        Write-Log "${why}: туннель уже поднят."
     }
     elseif (Start-TunnelAfterTrusted) {
-        Write-Log "Ушли из доверенной сети ($($other -join ', ')): туннель $TunnelName снова поднят."
+        Write-Log "${why}: туннель $TunnelName снова поднят."
     }
     else {
-        Write-Log "Ушли из доверенной сети ($($other -join ', ')): туннель $TunnelName поднять не удалось — поднимите его в клиенте WireGuard (Activate)."
+        Write-Log "${why}: туннель $TunnelName поднять не удалось — поднимите его в клиенте WireGuard (Activate)."
     }
 }
 
