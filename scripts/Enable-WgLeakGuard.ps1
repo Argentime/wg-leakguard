@@ -639,13 +639,20 @@ function Register-GuardTask([string]$Name, [string]$Arguments, $Triggers, $Setti
     }
 }
 
-function Stop-WatchdogProcess {
-    # Остановка задачи пользователя завершает conhost.exe, а сам powershell.exe со сторожем
-    # может остаться (проверено). Два сторожа перезапускали бы туннель наперегонки.
-    $rx = [regex]::Escape((Split-Path -Leaf $DogScript))
-    Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
-        Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $rx } |
-        ForEach-Object { Stop-Process -Id $_.ProcessId -Force -ErrorAction SilentlyContinue }
+function Stop-GuardTask([string]$Name, [string]$Script, [int]$WaitSec = 0) {
+    # Перед перерегистрацией задачи убираем её работающие и стоящие в очереди экземпляры: они
+    # запущены с прежними параметрами ярлыка и могли бы отменить новые настройки (например,
+    # опустить туннель в сети, которая уже не считается доверенной).
+    # Остановка задачи пользователя завершает conhost.exe, а сам powershell.exe может остаться
+    # (проверено) — ждём до WaitSec секунд, пока он закончит работу, остаток завершаем.
+    Stop-ScheduledTask -TaskName $Name -ErrorAction SilentlyContinue
+    $rx = [regex]::Escape((Split-Path -Leaf $Script))
+    $find = {
+        @(Get-CimInstance Win32_Process -Filter "Name='powershell.exe'" |
+            Where-Object { $_.ProcessId -ne $PID -and $_.CommandLine -match $rx })
+    }
+    for ($i = 0; $i -lt ($WaitSec * 2) -and (& $find).Count; $i++) { Start-Sleep -Milliseconds 500 }
+    foreach ($p in (& $find)) { Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue }
 }
 
 function Remove-GuardService {
@@ -661,6 +668,7 @@ function Remove-GuardService {
 }
 
 function Register-HostsTask {
+    Stop-GuardTask $TaskName $HostsUpdater 10
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$HostsUpdater`" -ConfigPath `"$ConfigPath`""
     $triggers = @(
         (New-StartTrigger),
@@ -674,6 +682,7 @@ function Register-HostsTask {
 
 function Register-NetworkTask {
     # Запуск при подключении к любой сети и при запуске/остановке туннеля
+    Stop-GuardTask $NetTaskName $NetScript 10
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$NetScript`" -ConfigPath `"$ConfigPath`""
     if ($TunnelName)  { $arg += " -TunnelName `"$TunnelName`"" }
     if ($TrustedWifi) { $arg += " -TrustedWifi `"$TrustedWifi`"" }
@@ -699,9 +708,9 @@ function Register-NetworkTask {
 }
 
 function Register-WatchdogTask {
-    # Работает постоянно; перезапускаем, чтобы подхватить новую версию скрипта
-    Stop-ScheduledTask -TaskName $DogTaskName -ErrorAction SilentlyContinue
-    Stop-WatchdogProcess
+    # Работает постоянно; перезапускаем, чтобы подхватить новую версию скрипта.
+    # Два сторожа перезапускали бы туннель наперегонки — прежний завершаем сразу.
+    Stop-GuardTask $DogTaskName $DogScript
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$DogScript`" -TunnelName `"$TunnelName`""
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
