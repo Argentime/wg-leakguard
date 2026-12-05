@@ -10,7 +10,8 @@
 | `DefaultOutboundAction Block`, `Enabled True` во всех профилях | Enable (первое включение) | `state.json` → `Profiles` | Disable |
 | Выключение чужих исходящих allow-правил (PersistentStore) | Enable (первое включение) | `state.json` → `DisabledRules` (Name) | Disable включает те, что ещё существуют |
 | Правила `Group 'WG-LeakGuard'` | Enable, OnNetwork, Update-hosts | — | Disable удаляет группу |
-| Правило Hyper-V `WG-LeakGuard-WSL-Out` | Enable | — | Disable по префиксу имени |
+| Правило Hyper-V `WG-LeakGuard-WSL-LAN` (WSL → локальные адреса) | Enable | — | Disable по префиксу имени |
+| Правило Hyper-V `WG-LeakGuard-WSL-Out` (WSL → интернет; есть, только пока туннель поднят) | Enable, сторож, OnNetwork | — | Disable по префиксу имени |
 | Блок в `C:\Windows\System32\drivers\etc\hosts` | Update-hosts | — | Disable (`-Remove`) |
 | `endpoint-cache.json` (последние IP сервера) | Update-hosts | — | **Не удаляется намеренно** (старт без сети) |
 | `HKLM\SOFTWARE\Policies\Microsoft\Windows NT\DNSClient\DisableSmartNameResolution = 1` | Enable | `dns-policy.json` | Disable (значение или удаление; пустой ключ удаляется) |
