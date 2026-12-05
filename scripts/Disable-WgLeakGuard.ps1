@@ -159,7 +159,10 @@ Invoke-Step 'Брандмауэр' {
 # --- 2a. Правила брандмауэра Hyper-V (WSL) -----------------------------------
 Invoke-Step 'Правило для WSL' {
     if (Get-Command Get-NetFirewallHyperVRule -ErrorAction SilentlyContinue) {
-        $hv = @(Get-NetFirewallHyperVRule -ErrorAction SilentlyContinue | Where-Object { $_.Name -like 'WG-LeakGuard-*' })
+        # Копии обычных правил хоста (источник HostFirewall*) отсюда не удаляются — они исчезают
+        # вместе с самими правилами
+        $hv = @(Get-NetFirewallHyperVRule -ErrorAction SilentlyContinue |
+            Where-Object { $_.Name -like 'WG-LeakGuard-*' -and [string]$_.PolicyStoreSourceType -notlike 'HostFirewall*' })
         if ($hv.Count) {
             $hv | Remove-NetFirewallHyperVRule
             Write-Host 'Правило для WSL удалено.' -ForegroundColor Green

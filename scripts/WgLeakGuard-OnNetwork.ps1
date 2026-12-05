@@ -29,7 +29,10 @@ param(
     [switch]$ManageWarp,
 
     # Не опускать туннель в доверенной сети
-    [switch]$KeepTunnelOnTrustedWifi
+    [switch]$KeepTunnelOnTrustedWifi,
+
+    # Управлять полным доступом WSL в интернет (правило брандмауэра Hyper-V WG-LeakGuard-WSL-Out)
+    [switch]$ManageWsl
 )
 
 $ErrorActionPreference = 'Continue'
@@ -51,6 +54,26 @@ function Write-Log([string]$Message) {
     $line = '{0}  {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message
     Write-Host $line
     try { Add-Content -LiteralPath $LogFile -Value $line -Encoding UTF8 } catch { }
+}
+
+function Update-WslAccess {
+    # Полный доступ WSL в интернет — только пока туннель поднят или пока он опущен нами в
+    # доверенной сети (то же условие, что у сторожа; сторож проверяет его каждую секунду,
+    # здесь — подстраховка на случай, если сторож не работает).
+    $svc  = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+    $want = ($svc -and [string]$svc.Status -eq 'Running') -or
+            (-not $svc -and (Test-Path -LiteralPath $TrustedTunnelFile))
+    $name = 'WG-LeakGuard-WSL-Out'
+    $r = Get-NetFirewallHyperVRule -Name $name -ErrorAction SilentlyContinue
+    if ($want -and -not $r) {
+        New-NetFirewallHyperVRule -Name $name -DisplayName 'WG-LeakGuard: WSL' -Direction Outbound `
+            -VMCreatorId '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}' -Action Allow -Enabled True -ErrorAction Stop | Out-Null
+        Write-Log 'WSL: доступ в интернет открыт (туннель поднят или доверенная сеть).'
+    }
+    elseif (-not $want -and $r) {
+        $r | Remove-NetFirewallHyperVRule -ErrorAction Stop
+        Write-Log 'WSL: доступ в интернет закрыт (туннель не поднят).'
+    }
 }
 
 function Test-TunnelUp {
@@ -299,6 +322,11 @@ catch { Write-Log "Доверенная сеть: ошибка: $_" }
 # --- 1a. Туннель в доверенной сети ---
 if ($TunnelName) {
     try { Update-TunnelInTrusted $trustedAddrs } catch { Write-Log "Туннель в доверенной сети: ошибка: $_" }
+}
+
+# --- 1b. WSL: полный доступ в интернет только при поднятом туннеле ---
+if ($ManageWsl -and $TunnelName) {
+    try { Update-WslAccess } catch { Write-Log "WSL: ошибка: $_" }
 }
 
 # --- 2. Cloudflare WARP ---

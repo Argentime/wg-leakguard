@@ -55,6 +55,11 @@ param(
     [ValidateSet('Tailscale', 'Radmin', 'VMware', 'VirtualBox', 'WSL', 'WARP')]
     [string[]]$Skip = @(),
 
+    # Виртуальные машины VMware / VirtualBox (режим NAT) и так ходят в интернет через туннель.
+    # Этот ключ дополнительно выпускает их напрямую, с реальным IP, когда туннель опущен.
+    [ValidateSet('VMware', 'VirtualBox')]
+    [string[]]$DirectVM = @(),
+
     # Доверенные Wi-Fi сети через запятую: пока компьютер подключён к одной из них,
     # защита трафик не блокирует. Пустая строка — доверенных сетей нет.
     [string]$TrustedWifi = 'InnoWarsaw',
@@ -234,6 +239,9 @@ $Found = [ordered]@{
 }
 $Use = @{}
 foreach ($k in $Found.Keys) { $Use[$k] = $Found[$k] -and ($Skip -notcontains $k) }
+# Трафик ВМ в режиме NAT отправляет процесс на хосте с адреса туннеля — он проходит по основному
+# правилу. Отдельное разрешение программе нужно, только чтобы пускать ВМ мимо туннеля.
+foreach ($k in 'VMware', 'VirtualBox') { $Use[$k] = $Use[$k] -and ($DirectVM -contains $k) }
 
 if ($ConfigPath) {
     $ConfigPath = (Resolve-Path -LiteralPath $ConfigPath).Path
@@ -396,8 +404,10 @@ function Sync-Integrations {
         Where-Object { $_.Name -match '^WG-LeakGuard-(Tailscale|Radmin|VMware|VBox|WARP)-' } |
         Remove-NetFirewallRule
     if ($hvFirewall) {
+        # Windows показывает здесь и копии обычных правил хоста (источник HostFirewall*), в том
+        # числе наших WG-LeakGuard-LAN/Tunnel; удалить их отсюда нельзя («Access is denied»).
         Get-NetFirewallHyperVRule -ErrorAction SilentlyContinue |
-            Where-Object { $_.Name -like 'WG-LeakGuard-*' } |
+            Where-Object { $_.Name -like 'WG-LeakGuard-*' -and [string]$_.PolicyStoreSourceType -notlike 'HostFirewall*' } |
             Remove-NetFirewallHyperVRule
     }
 
@@ -424,13 +434,13 @@ function Sync-Integrations {
     }
 
     if ($Use.VMware) {
-        # Трафик ВМ в режиме NAT отправляет служба NAT VMware от своего имени
+        # Только по ключу -DirectVM: ВМ в режиме NAT выходят в интернет и при опущенном туннеле
         New-NetFirewallRule @common -Name 'WG-LeakGuard-VMware-NAT' -DisplayName 'WG-LeakGuard: NAT виртуальных машин VMware' `
             -Program $VMwareNatExe | Out-Null
     }
 
     if ($Use.VirtualBox) {
-        # В режиме NAT трафик ВМ отправляет сам процесс VirtualBox от своего имени
+        # Только по ключу -DirectVM (в режиме NAT трафик ВМ отправляет сам процесс VirtualBox)
         foreach ($exe in $VBoxExes) {
             $leaf = [System.IO.Path]::GetFileNameWithoutExtension($exe)
             New-NetFirewallRule @common -Name "WG-LeakGuard-VBox-$leaf" `
@@ -455,12 +465,30 @@ function Sync-Integrations {
     }
 
     if ($Use.WSL) {
-        New-NetFirewallHyperVRule -Name 'WG-LeakGuard-WSL-Out' -DisplayName 'WG-LeakGuard: WSL' `
-            -Direction Outbound -VMCreatorId $WslCreatorId -Action Allow -Enabled True | Out-Null
+        # WSL в режиме NAT обычные правила хоста не фильтруют — только брандмауэр Hyper-V, а он не
+        # умеет отличать трафик через туннель от трафика мимо него. Поэтому правил два:
+        #   WSL-LAN — постоянное, только локальные адреса (связь с хостом и локальной сетью);
+        #   WSL-Out — полный доступ; существует, только пока туннель поднят. Его создают и
+        #             удаляют сторож и задача смены сети (ключ -ManageWsl).
+        # В режимах WSL, где трафик идёт от имени хоста, эти правила ничего не меняют.
+        try {
+            New-NetFirewallHyperVRule -Name 'WG-LeakGuard-WSL-LAN' -DisplayName 'WG-LeakGuard: WSL, локальная сеть' `
+                -Direction Outbound -VMCreatorId $WslCreatorId -Action Allow -Enabled True `
+                -RemoteAddresses $Lan | Out-Null
+        }
+        catch { Write-Warning "Правило локальной сети для WSL не создано: $_" }
+        if ($TunnelName -and (Get-Service -Name "WireGuardTunnel`$$TunnelName" -ErrorAction SilentlyContinue).Status -eq 'Running') {
+            New-NetFirewallHyperVRule -Name 'WG-LeakGuard-WSL-Out' -DisplayName 'WG-LeakGuard: WSL' `
+                -Direction Outbound -VMCreatorId $WslCreatorId -Action Allow -Enabled True | Out-Null
+        }
     }
 
     foreach ($k in $Found.Keys) {
-        $state = if ($Use[$k]) { 'разрешено' } elseif ($Found[$k]) { 'пропущено (-Skip)' } else { 'не установлено' }
+        $state = if ($k -eq 'WSL' -and $Use[$k]) { 'разрешено, пока поднят туннель' }
+                 elseif ($Use[$k]) { 'разрешено' }
+                 elseif ($Found[$k] -and $Skip -contains $k) { 'пропущено (-Skip)' }
+                 elseif ($Found[$k]) { 'через туннель (напрямую — ключ -DirectVM)' }
+                 else { 'не установлено' }
         $color = if ($Use[$k]) { 'Green' } else { 'DarkGray' }
         Write-Host ('  {0,-11} {1}' -f $k, $state) -ForegroundColor $color
     }
@@ -688,6 +716,7 @@ function Register-NetworkTask {
     if ($TrustedWifi) { $arg += " -TrustedWifi `"$TrustedWifi`"" }
     if ($Use.WARP)    { $arg += ' -ManageWarp' }
     if ($KeepTunnelOnTrustedWifi) { $arg += ' -KeepTunnelOnTrustedWifi' }
+    if ($Use.WSL)     { $arg += ' -ManageWsl' }
 
     $cls = Get-CimClass -ClassName MSFT_TaskEventTrigger -Namespace Root/Microsoft/Windows/TaskScheduler
     $tNet = New-CimInstance -CimClass $cls -ClientOnly
@@ -712,6 +741,7 @@ function Register-WatchdogTask {
     # Два сторожа перезапускали бы туннель наперегонки — прежний завершаем сразу.
     Stop-GuardTask $DogTaskName $DogScript
     $arg = "-NoProfile -ExecutionPolicy Bypass -File `"$DogScript`" -TunnelName `"$TunnelName`""
+    if ($Use.WSL) { $arg += ' -ManageWsl' }
     $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries `
         -ExecutionTimeLimit ([TimeSpan]::Zero) -MultipleInstances IgnoreNew `
         -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)

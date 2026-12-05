@@ -41,7 +41,11 @@ param(
     [int]$WakeGraceSec     = 60,
     [int]$NetSettleSec     = 5,
     [int]$GwSilentMaxSec   = 30,
-    [int]$StableResetSec   = 60
+    [int]$StableResetSec   = 60,
+
+    # Управлять полным доступом WSL в интернет (правило брандмауэра Hyper-V WG-LeakGuard-WSL-Out):
+    # оно существует, только пока туннель поднят
+    [switch]$ManageWsl
 )
 
 $ErrorActionPreference = 'Continue'
@@ -58,6 +62,9 @@ $GraceBaseSec  = 15                # после перезапуска даём 
 $GraceMaxSec   = 120               # самая длинная пауза между перезапусками
 $RecoverDelays = @(5, 15, 30, 60)  # паузы между попытками поднять туннель после сбоя перезапуска
 $SvcTimeoutSec = 20                # сколько ждать остановки / запуска службы
+$WslRule       = 'WG-LeakGuard-WSL-Out'
+$WslCreatorId  = '{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}'   # идентификатор WSL в брандмауэре Hyper-V
+$WslResyncSec  = 60                # как часто сверять правило WSL, даже если туннель не менялся
 
 function Write-Log([string]$Message) {
     $line = '{0}  {1}' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $Message
@@ -207,7 +214,32 @@ function Stop-TunnelService {
     return "служба не остановилась за $SvcTimeoutSec с (состояние: $(Get-TunnelStatus))"
 }
 
+function Set-WslFullAccess([bool]$On) {
+    # WSL в режиме NAT обычные правила хоста не фильтруют: когда туннель опущен, полное
+    # разрешение выпустило бы WSL в интернет с реальным IP. Поэтому правило есть, только
+    # пока туннель поднят (или опущен задачей смены сети в доверенной Wi-Fi).
+    if (-not $ManageWsl) { return }
+    try {
+        $r = Get-NetFirewallHyperVRule -Name $WslRule -ErrorAction SilentlyContinue
+        if ($On -and -not $r) {
+            New-NetFirewallHyperVRule -Name $WslRule -DisplayName 'WG-LeakGuard: WSL' -Direction Outbound `
+                -VMCreatorId $WslCreatorId -Action Allow -Enabled True -ErrorAction Stop | Out-Null
+            Write-Log 'WSL: доступ в интернет открыт (туннель поднят или доверенная сеть).'
+        }
+        elseif (-not $On -and $r) {
+            $r | Remove-NetFirewallHyperVRule -ErrorAction Stop
+            Write-Log 'WSL: доступ в интернет закрыт (туннель не поднят).'
+        }
+        $script:wslOpen = $On
+    }
+    catch {
+        $script:wslOpen = $null   # состояние неизвестно — сверим на следующем круге
+        Write-Log "WSL: не удалось изменить правило: $(Get-ErrorText $_)"
+    }
+}
+
 function Restart-Tunnel {
+    Set-WslFullAccess $false   # пока туннель перезапускается, трафик WSL пошёл бы мимо него
     $e = Stop-TunnelService
     if ($e) { return "остановка: $e" }
     $e = Start-TunnelService
@@ -221,6 +253,7 @@ function Reset-TunnelService {
     if (-not (Test-Path -LiteralPath $DpapiConf) -or -not (Test-Path -LiteralPath $WgGui)) {
         return 'конфигурация туннеля в клиенте WireGuard не найдена'
     }
+    Set-WslFullAccess $false
     try {
         if (Get-Service -Name $SvcName -ErrorAction SilentlyContinue) {
             Start-Process -FilePath $WgGui -ArgumentList '/uninstalltunnelservice', "`"$TunnelName`"" -Wait -WindowStyle Hidden
@@ -274,6 +307,8 @@ $recover          = $null    # не $null — перезапуск не удал
 $expectedNext     = Get-Date
 $hourStart        = Get-Date
 $hourRestarts     = 0
+$wslOpen          = $null    # есть ли сейчас правило полного доступа WSL ($null — неизвестно)
+$wslCheckedAt     = [datetime]::MinValue
 
 while ($true) {
     if (-not (Test-Path -LiteralPath $StateFile)) {
@@ -299,6 +334,15 @@ while ($true) {
     }
 
     $svc = Get-Service -Name $SvcName -ErrorAction SilentlyContinue
+
+    if ($ManageWsl) {
+        $wslWant = ($svc -and [string]$svc.Status -eq 'Running') -or
+                   (-not $svc -and (Test-Path -LiteralPath $TrustedTunnelFile))
+        if ($wslOpen -ne $wslWant -or ($t - $wslCheckedAt).TotalSeconds -ge $WslResyncSec) {
+            Set-WslFullAccess $wslWant
+            $wslCheckedAt = $t
+        }
+    }
 
     if ($recover) {
         # --- 0. Поднимаем туннель после неудачного перезапуска ---

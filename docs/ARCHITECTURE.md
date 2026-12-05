@@ -29,7 +29,9 @@
    (`tailscaled.exe`), Radmin (`RvControlSvc.exe`), VMware (`vmnat.exe` в SysWOW64/System32),
    VirtualBox (`VirtualBoxVM.exe`, `VBoxNetNAT.exe`, `VirtualBox.exe`), WSL (наличие
    cmdlet'ов брандмауэра Hyper-V и VMCreator `{40E0AC32-46A5-438A-A0B2-2B479E8F2E90}`),
-   WARP (`warp-svc.exe`). `-Skip` исключает.
+   WARP (`warp-svc.exe`). `-Skip` исключает. Для VMware и VirtualBox правила создаются
+   только по ключу `-DirectVM`: трафик ВМ в режиме NAT отправляет процесс хоста с адреса
+   туннеля, и он проходит по `WG-LeakGuard-Tunnel` без исключения.
 2. **Разбор конфига** (`-ConfigPath`): `Address` (адреса туннеля), `Endpoint` (имя и
    порт сервера), `ListenPort`, `DNS`. Альтернатива — ручной набор `-TunnelAddress`.
 3. **Шаг 0 — туннель существует** (`Assert-TunnelExists`, только с `-TunnelName`): служба
@@ -90,11 +92,25 @@
 | `WG-LeakGuard-Tailscale-Net` | Local И Remote в `100.64.0.0/10`, `fd7a:115c:a1e0::/48` |
 | `WG-LeakGuard-Radmin-RvControlSvc`, `-Radmin-RadminVPN` | Program |
 | `WG-LeakGuard-Radmin-Net` | Local И Remote в `26.0.0.0/8`, `fdfd::/16` |
-| `WG-LeakGuard-VMware-NAT` | Program `vmnat.exe` |
-| `WG-LeakGuard-VBox-<exe>` | Program процессов VirtualBox |
+| `WG-LeakGuard-VMware-NAT` | Program `vmnat.exe`; только с `-DirectVM VMware` (ВМ выходят мимо туннеля, когда он опущен) |
+| `WG-LeakGuard-VBox-<exe>` | Program процессов VirtualBox; только с `-DirectVM VirtualBox` |
 | `WG-LeakGuard-WARP-Service` | Program `warp-svc.exe` |
 | `WG-LeakGuard-WARP-Tunnel` | InterfaceAlias адаптера с описанием `*Cloudflare WARP*` (если найден) |
-| `WG-LeakGuard-WSL-Out` (Hyper-V rule) | `New-NetFirewallHyperVRule`, Outbound Allow для VMCreator WSL |
+| `WG-LeakGuard-WSL-LAN` (Hyper-V rule) | Outbound Allow для VMCreator WSL, `RemoteAddresses` = локальные адреса (как в `WG-LeakGuard-LAN`); постоянное |
+| `WG-LeakGuard-WSL-Out` (Hyper-V rule) | Outbound Allow для VMCreator WSL без ограничений; **существует, только пока туннель поднят** (см. ниже) |
+
+**WSL.** В режиме NAT трафик WSL пересылается хостом, и обычные правила хоста его не
+фильтруют — действует только брандмауэр Hyper-V, который не отличает трафик через туннель от
+трафика мимо него. Поэтому полное правило `WG-LeakGuard-WSL-Out` создаётся, когда служба
+туннеля `Running` (или туннель опущен задачей смены сети в доверенной Wi-Fi — метка
+`trusted-tunnel.json`), и удаляется в остальных случаях. Управляют им сторож (проверка каждую
+секунду; перед собственным перезапуском туннеля правило снимается заранее) и задача смены сети
+(подстраховка) — обоим передаётся ключ `-ManageWsl`. Известные ограничения: при ручном
+выключении туннеля в клиенте WireGuard правило живёт до ~1 с; при уходе из доверенной сети —
+пока задача смены сети не обработает событие. В режимах WSL, где трафик идёт от имени хоста
+(mirrored и подобные), он подчиняется обычным правилам хоста, и этих ограничений нет.
+В списке `Get-NetFirewallHyperVRule` Windows показывает и копии обычных правил хоста (источник
+`HostFirewall*`) — удалять их оттуда нельзя, скрипты их пропускают.
 
 Двойное условие Local И Remote для сетей Tailscale/Radmin — защита от провайдеров,
 выдающих адреса из тех же диапазонов (CGNAT `100.64/10`).
